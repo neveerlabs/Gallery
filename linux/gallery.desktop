@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Gallery
+Comment=Local photo and video gallery
+Exec=/home/neverlabs/Projects/gallery/build/linux/x64/release/bundle/gallery
+Icon=gallery
+Terminal=false
+Categories=Graphics;Photography;
+StartupNotify=true
+StartupWMClass=com.neverl.gallery
