@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:gallery/models/media_analysis.dart';
 import 'package:gallery/models/media_asset.dart';
 import 'package:gallery/services/chat_store.dart';
 import 'package:gallery/services/gemini_service.dart';
@@ -67,6 +68,35 @@ void main() {
           'media',
         ]),
       );
+      final usageTable = await database.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'media_reference_usage'",
+      );
+      expect(usageTable, hasLength(1));
+      final analysisColumns = await database.rawQuery(
+        'PRAGMA table_info(media_analyses)',
+      );
+      expect(
+        analysisColumns.map((column) => column['name']),
+        containsAll(['path', 'original_name', 'signature', 'description']),
+      );
+      expect(
+        analysisColumns.map((column) => column['name']),
+        containsAll([
+          'visual_prompt',
+          'composition',
+          'lighting',
+          'color_palette',
+          'camera_perspective',
+          'texture_details',
+          'scene_tags_json',
+          'pose_tags_json',
+          'clothing_tags_json',
+          'expression_tags_json',
+          'subject_tags_json',
+          'photorealism_score',
+          'visual_quality_score',
+        ]),
+      );
       await database.close();
     },
   );
@@ -111,6 +141,155 @@ void main() {
     await store.close();
   });
 
+  test(
+    'upgrades the existing media-analysis table with prompt details',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-chat-v4-migration-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final databasePath = '${directory.path}/chat.sqlite3';
+      sqfliteFfiInit();
+      final oldDatabase = await databaseFactoryFfi.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 4,
+          onCreate: (db, version) async {
+            await db.execute('''
+            CREATE TABLE messages (
+              id TEXT PRIMARY KEY,
+              role TEXT NOT NULL CHECK (role IN ('user', 'model')),
+              content TEXT NOT NULL,
+              timestamp INTEGER NOT NULL,
+              created_at_utc TEXT NOT NULL,
+              media TEXT
+            )
+          ''');
+            await db.execute('''
+            CREATE TABLE message_embeddings (
+              message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+              content_hash TEXT NOT NULL,
+              vector_json TEXT NOT NULL
+            )
+          ''');
+            await db.execute('''
+            CREATE TABLE media_analyses (
+              path TEXT PRIMARY KEY,
+              original_name TEXT,
+              signature TEXT NOT NULL,
+              description TEXT,
+              suggested_name TEXT,
+              tags_json TEXT NOT NULL,
+              confidence REAL,
+              error TEXT,
+              analyzed_at TEXT NOT NULL
+            )
+          ''');
+          },
+        ),
+      );
+      await oldDatabase.close();
+
+      final store = ChatStore(databasePath: databasePath);
+      expect(await store.loadMediaAnalyses(), isEmpty);
+      await store.close();
+      final migrated = await databaseFactoryFfi.openDatabase(databasePath);
+      final columns = await migrated.rawQuery(
+        'PRAGMA table_info(media_analyses)',
+      );
+      expect(
+        columns.map((column) => column['name']),
+        containsAll([
+          'visual_prompt',
+          'photorealism_score',
+          'visual_quality_score',
+          'scene_tags_json',
+          'pose_tags_json',
+          'clothing_tags_json',
+          'expression_tags_json',
+          'subject_tags_json',
+        ]),
+      );
+      await migrated.close();
+    },
+  );
+
+  test(
+    'persists media analysis and updates chat attachment paths on rename',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-media-analysis-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final store = ChatStore(databasePath: '${directory.path}/chat.sqlite3');
+      const oldPath = '/media/old-name.jpg';
+      const newPath = '/media/sunset-over-water.jpg';
+      await store.addMessage(
+        role: 'user',
+        content: 'What is in this picture?',
+        mediaPaths: const [oldPath],
+      );
+      await store.saveMediaAnalysis(
+        const MediaAnalysis(
+          path: oldPath,
+          originalName: 'old-name.jpg',
+          signature: '123:456',
+          description: 'Sunset over a calm sea.',
+          suggestedName: 'sunset-over-water',
+          tags: ['sunset', 'sea'],
+          sceneTags: ['bedroom'],
+          poseTags: ['sitting on bed'],
+          clothingTags: ['crop top'],
+          expressionTags: ['smiling'],
+          subjectTags: ['person', 'long dark hair'],
+          confidence: 0.94,
+          error: null,
+          analyzedAt: '2026-12-08T00:00:00.000Z',
+        ),
+      );
+
+      await store.recordMediaReferencesUsed([oldPath]);
+      await store.recordMediaReferencesUsed([oldPath]);
+      await store.replaceMediaPath(oldPath, newPath);
+
+      expect((await store.loadMessages()).single.mediaPaths, [newPath]);
+      expect(await store.loadMediaReferenceUsage(), {newPath: 2});
+      expect(await store.loadMediaAnalyses(), isEmpty);
+      await store.saveMediaAnalysis(
+        const MediaAnalysis(
+          path: newPath,
+          originalName: 'old-name.jpg',
+          signature: '123:456',
+          description: 'Sunset over a calm sea.',
+          suggestedName: 'sunset-over-water',
+          tags: ['sunset', 'sea'],
+          sceneTags: ['bedroom'],
+          poseTags: ['sitting on bed'],
+          clothingTags: ['crop top'],
+          expressionTags: ['smiling'],
+          subjectTags: ['person', 'long dark hair'],
+          confidence: 0.94,
+          error: null,
+          analyzedAt: '2026-12-08T00:00:00.000Z',
+        ),
+      );
+      expect((await store.loadMediaAnalyses())[newPath]?.tags, [
+        'sunset',
+        'sea',
+      ]);
+      final analysis = (await store.loadMediaAnalyses())[newPath]!;
+      expect(analysis.sceneTags, ['bedroom']);
+      expect(
+        mediaTagRelevance(
+          analysis,
+          'portrait of a smiling person wearing a crop top in a bedroom',
+        ),
+        greaterThan(0.25),
+      );
+      await store.close();
+    },
+  );
+
   group('Local media naming', () {
     test('keeps the existing extension and appends it when omitted', () {
       expect(normalizedMediaName('PHOTO.JPG', 'Sunset'), 'Sunset.jpg');
@@ -127,6 +306,28 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test(
+      'AI filenames are sanitized and collisions get a unique suffix',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'gallery-ai-rename-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final source = File('${directory.path}/IMG_4827.JPG')
+          ..writeAsBytesSync([1, 2, 3]);
+        File('${directory.path}/sunset-over-lake.jpg').writeAsBytesSync([4]);
+        final asset = await MediaAsset.fromFile(source, root: directory.path);
+
+        final renamed = await LocalLibrary(
+          settingsPath: '${directory.path}/settings.json',
+        ).renameFromAi(asset, 'Sunset over Lake!', directory.path);
+
+        expect(renamed.name, 'sunset-over-lake (1).jpg');
+        expect(await File(renamed.path).readAsBytes(), [1, 2, 3]);
+        expect(await source.exists(), isFalse);
+      },
+    );
   });
 
   group('Gemini requests', () {
@@ -337,8 +538,10 @@ void main() {
         );
         await library.saveApiKeys(['test-key']);
         final requests = <String>[];
+        final requestBodies = <String>[];
         final client = MockClient((request) async {
           requests.add(request.url.path);
+          requestBodies.add(request.body);
           final body = jsonDecode(request.body) as Map<String, dynamic>;
           if (request.url.path.endsWith(':batchEmbedContents')) {
             final batch = body['requests'] as List;
@@ -388,7 +591,40 @@ void main() {
           size: 24,
           modifiedAt: DateTime.utc(2025),
         );
-        final service = GeminiService(library, client: client);
+        final store = ChatStore(databasePath: '${directory.path}/chat.sqlite3');
+        await store.saveMediaAnalysis(
+          MediaAnalysis(
+            path: beach.path,
+            originalName: beach.name,
+            signature: mediaSignature(beach),
+            description: 'Sunset over the ocean with warm orange light.',
+            subject: 'Ocean at sunset.',
+            visualPrompt: 'Wide sunset photograph, horizon low in frame, warm natural light.',
+            composition: 'Wide framing with the horizon below center.',
+            lighting: 'Soft golden-hour backlight.',
+            colorPalette: 'Warm orange, deep blue, and black silhouettes.',
+            cameraPerspective: 'Wide eye-level view.',
+            textureDetails:
+                'Fine wave highlights and a crisp railing silhouette.',
+            sceneTags: const ['beach', 'ocean', 'sunset'],
+            poseTags: const ['standing by a railing'],
+            clothingTags: const ['dark jacket'],
+            expressionTags: const ['looking away'],
+            subjectTags: const ['person', 'long dark hair'],
+            suggestedName: 'sunset-ocean',
+            tags: const ['sunset', 'ocean'],
+            confidence: 0.9,
+            photorealismScore: 0.96,
+            visualQualityScore: 0.88,
+            error: null,
+            analyzedAt: '2026-12-08T00:00:00.000Z',
+          ),
+        );
+        final service = GeminiService(
+          library,
+          chatStore: store,
+          client: client,
+        );
 
         final matches = await service.retrieveRelevantAssets('ocean beach', [
           beach,
@@ -398,6 +634,313 @@ void main() {
         expect(matches, [beach]);
         expect(requests, hasLength(2));
         expect(await library.readSemanticIndex(), contains(beach.path));
+        expect(requestBodies.first, contains('Sunset over the ocean'));
+        expect(requestBodies.first, contains('photorealistic visual prompt'));
+        expect(requestBodies.first, contains('scene/location tags: beach'));
+        await store.close();
+      },
+    );
+
+    test(
+      'ranks references by requested scene pose and clothing tags',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'gallery-tag-matching-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final library = LocalLibrary(
+          settingsPath: '${directory.path}/settings.json',
+        );
+        await library.saveApiKeys(['test-key']);
+        final store = ChatStore(databasePath: '${directory.path}/chat.sqlite3');
+        final matching = MediaAsset(
+          path: '${directory.path}/matching.jpg',
+          name: 'portrait-a.jpg',
+          kind: MediaKind.photo,
+          size: 12,
+          modifiedAt: DateTime.utc(2025),
+        );
+        final unrelated = MediaAsset(
+          path: '${directory.path}/unrelated.jpg',
+          name: 'portrait-b.jpg',
+          kind: MediaKind.photo,
+          size: 12,
+          modifiedAt: DateTime.utc(2025),
+        );
+        for (final (asset, scene, pose, clothing) in [
+          (matching, ['bedroom'], ['smiling at camera'], ['crop top']),
+          (unrelated, ['forest'], ['walking away'], ['winter coat']),
+        ]) {
+          await store.saveMediaAnalysis(
+            MediaAnalysis(
+              path: asset.path,
+              originalName: asset.name,
+              signature: mediaSignature(asset),
+              description: 'A portrait photo.',
+              suggestedName: asset.name,
+              tags: const ['portrait'],
+              sceneTags: scene,
+              poseTags: pose,
+              clothingTags: clothing,
+              expressionTags: const ['smiling'],
+              subjectTags: const ['person'],
+              confidence: 0.9,
+              photorealismScore: 0.9,
+              visualQualityScore: 0.9,
+              error: null,
+              analyzedAt: '2026-12-08T00:00:00.000Z',
+            ),
+          );
+        }
+        final service = GeminiService(
+          library,
+          chatStore: store,
+          client: MockClient((request) async {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            if (request.url.path.endsWith(':batchEmbedContents')) {
+              final batch = body['requests'] as List;
+              return http.Response(
+                jsonEncode({
+                  'embeddings': [
+                    for (final _ in batch)
+                      {
+                        'values': [1.0, 0.0],
+                      },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'embedding': {
+                  'values': [1.0, 0.0],
+                },
+              }),
+              200,
+            );
+          }),
+        );
+
+        final results = await service.retrieveRelevantAssets(
+          'smiling in a bedroom wearing a crop top',
+          [unrelated, matching],
+          preferPhotorealisticReferences: true,
+        );
+
+        expect(results, [matching, unrelated]);
+        await store.close();
+      },
+    );
+
+    test('analyzes a photo and validates structured Gemini output', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-media-analysis-api-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final library = LocalLibrary(
+        settingsPath: '${directory.path}/settings.json',
+      );
+      await library.saveApiKeys(['test-key']);
+      final photo = File('${directory.path}/photo.jpg')
+        ..writeAsBytesSync([1, 2, 3]);
+      final asset = await MediaAsset.fromFile(photo);
+      Map<String, dynamic>? requestBody;
+      final service = GeminiService(
+        library,
+        client: MockClient((request) async {
+          requestBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {
+                        'text': jsonEncode({
+                          'description': 'A red boat on a quiet lake.',
+                          'subject': 'A small red boat on a lake.',
+                          'visual_prompt': 'A red boat centered on calm water in soft morning light.',
+                          'composition':
+                              'Centered subject with water filling the frame.',
+                          'lighting': 'Soft diffuse morning light.',
+                          'color_palette':
+                              'Muted blue water and a bright red boat.',
+                          'camera_perspective': 'Low eye-level viewpoint.',
+                          'texture_details': 'Subtle ripples and visible painted boat texture.',
+                          'scene_tags': ['lake', 'outdoors'],
+                          'pose_tags': [],
+                          'clothing_tags': [],
+                          'expression_tags': [],
+                          'subject_tags': ['boat'],
+                          'suggested_filename': 'red-boat-on-lake',
+                          'tags': ['boat', 'lake', 'red'],
+                          'confidence': 0.92,
+                          'photorealism_score': 0.94,
+                          'visual_quality_score': 0.87,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+
+      final analysis = await service.analyzeMedia(asset);
+
+      expect(analysis.description, 'A red boat on a quiet lake.');
+      expect(analysis.visualPrompt, contains('soft morning light'));
+      expect(analysis.suggestedName, 'red-boat-on-lake');
+      expect(analysis.tags, ['boat', 'lake', 'red']);
+      expect(analysis.confidence, 0.92);
+      expect(analysis.photorealismScore, 0.94);
+      expect(analysis.visualQualityScore, 0.87);
+      expect(analysis.sceneTags, ['lake', 'outdoors']);
+      final parts =
+          ((requestBody!['contents'] as List).single['parts'] as List);
+      expect(parts, hasLength(2));
+      final inlineData =
+          (parts[1] as Map<String, dynamic>)['inlineData']
+              as Map<String, dynamic>;
+      expect(inlineData['mimeType'], 'image/jpeg');
+      expect(inlineData['data'], base64Encode([1, 2, 3]));
+    });
+
+    test(
+      'generation separates identity and realistic style references',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'gallery-image-generation-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final library = LocalLibrary(
+          settingsPath: '${directory.path}/settings.json',
+        );
+        await library.saveApiKeys(['test-key']);
+        final chatStore = ChatStore(
+          databasePath: '${directory.path}/chat.sqlite3',
+        );
+        final identity = File('${directory.path}/person.jpg')
+          ..writeAsBytesSync([11, 12, 13]);
+        final style = File('${directory.path}/style.jpg')
+          ..writeAsBytesSync([21, 22, 23]);
+        final styleAsset = await MediaAsset.fromFile(style);
+        await chatStore.saveMediaAnalysis(
+          MediaAnalysis(
+            path: styleAsset.path,
+            originalName: styleAsset.name,
+            signature: mediaSignature(styleAsset),
+            description: 'A crisp natural-light portrait.',
+            subject: 'A person outdoors.',
+            visualPrompt: 'Natural portrait with realistic skin texture.',
+            composition: 'Face framed with shallow background depth.',
+            lighting: 'Soft window light.',
+            colorPalette: 'Neutral skin tones and green background.',
+            cameraPerspective: 'Eye-level portrait.',
+            textureDetails: 'Natural skin and hair detail.',
+            sceneTags: const ['bedroom'],
+            poseTags: const ['looking at camera'],
+            clothingTags: const ['soft top'],
+            expressionTags: const ['smiling'],
+            subjectTags: const ['person', 'long dark hair'],
+            suggestedName: 'natural-light-portrait',
+            tags: const ['portrait', 'photorealistic', 'reference-worthy'],
+            confidence: 0.94,
+            photorealismScore: 0.95,
+            visualQualityScore: 0.9,
+            error: null,
+            analyzedAt: '2026-12-08T00:00:00.000Z',
+          ),
+        );
+        final requestBodies = <String, Map<String, dynamic>>{};
+        final service = GeminiService(
+          library,
+          chatStore: chatStore,
+          client: MockClient((request) async {
+            if (request.url.path.endsWith(':generateContent')) {
+              requestBodies['chat'] =
+                  jsonDecode(request.body) as Map<String, dynamic>;
+              return http.Response(
+                jsonEncode({
+                  'candidates': [
+                    {
+                      'content': {
+                        'parts': [
+                          {
+                            'functionCall': {
+                              'name': 'generate_image',
+                              'args': {
+                                'prompt':
+                                    'Realistic portrait in golden-hour light',
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            requestBodies['image'] =
+                jsonDecode(request.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'output_image': {
+                  'data': base64Encode([99, 98, 97]),
+                  'mime_type': 'image/png',
+                },
+              }),
+              200,
+            );
+          }),
+        );
+
+        final reply = await service.chat(
+          prompt: 'Create a realistic image using this same person.',
+          history: const [],
+          attachmentPaths: [identity.path],
+          root: directory.path,
+          ragAssets: [styleAsset],
+        );
+
+        final systemInstruction =
+            requestBodies['chat']!['systemInstruction']['parts'][0]['text']
+                as String;
+        final imageInput = requestBodies['image']!['input'] as List;
+        final imagePrompt =
+            (imageInput.first as Map<String, dynamic>)['text'] as String;
+        expect(
+          systemInstruction,
+          contains('preserve their visible facial geometry'),
+        );
+        expect(imagePrompt, contains('primary identity/subject references'));
+        expect(
+          imagePrompt,
+          contains('Gallery photographs selected for strong photorealism'),
+        );
+        expect(imageInput, hasLength(3));
+        expect(
+          (imageInput[1] as Map<String, dynamic>)['data'],
+          base64Encode([11, 12, 13]),
+        );
+        expect(
+          (imageInput[2] as Map<String, dynamic>)['data'],
+          base64Encode([21, 22, 23]),
+        );
+        expect(reply.generated?.kind, MediaKind.generated);
+        expect(
+          reply.generated?.path,
+          startsWith('${directory.path}/generate/'),
+        );
+        expect(await File(reply.generated!.path).readAsBytes(), [99, 98, 97]);
+        expect(await chatStore.loadMediaReferenceUsage(), {styleAsset.path: 1});
+        await chatStore.close();
       },
     );
   });
@@ -405,7 +948,7 @@ void main() {
   test('scans nested media and marks generated images', () async {
     final directory = await Directory.systemTemp.createTemp('gallery-scan-');
     addTearDown(() => directory.delete(recursive: true));
-    final generated = Directory('${directory.path}/Generated')..createSync();
+    final generated = Directory('${directory.path}/generate')..createSync();
     final photo = File('${directory.path}/photo.jpg')..writeAsBytesSync([1]);
     final output = File('${generated.path}/result.png')..writeAsBytesSync([1]);
     File('${directory.path}/notes.txt').writeAsBytesSync([1]);

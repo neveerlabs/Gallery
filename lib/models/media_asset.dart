@@ -61,7 +61,10 @@ class MediaAsset {
     return MediaAsset(
       path: file.path,
       name: p.basename(file.path),
-      kind: root != null && p.isWithin(p.join(root, 'Generated'), file.path)
+      kind:
+          root != null &&
+              (p.isWithin(p.join(root, 'generate'), file.path) ||
+                  p.isWithin(p.join(root, 'Generated'), file.path))
           ? MediaKind.generated
           : kind,
       size: metadata.size,

@@ -175,6 +175,30 @@ class LocalLibrary {
     return MediaAsset.fromFile(renamed, root: root);
   }
 
+  Future<MediaAsset> renameFromAi(
+    MediaAsset asset,
+    String suggestedStem,
+    String root,
+  ) async {
+    final stem = p
+        .basenameWithoutExtension(suggestedStem.trim())
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'-+'), '-')
+        .replaceAll(RegExp(r'^-|-$'), '');
+    if (stem.isEmpty) {
+      throw const FormatException('AI did not suggest a usable filename.');
+    }
+    final requestedName = normalizedMediaName(
+      asset.name,
+      stem.substring(0, stem.length > 90 ? 90 : stem.length),
+    );
+    if (requestedName == asset.name) return asset;
+    final destination = _uniquePath(p.dirname(asset.path), requestedName);
+    final renamed = await File(asset.path).rename(destination);
+    return MediaAsset.fromFile(renamed, root: root);
+  }
+
   Future<void> moveToTrash(MediaAsset asset) async {
     final result = await Process.run('gio', ['trash', asset.path]);
     if (result.exitCode != 0) {
@@ -185,6 +209,84 @@ class LocalLibrary {
         result.exitCode,
       );
     }
+  }
+
+  Future<List<String>> videoAnalysisFrames(MediaAsset asset) async {
+    if (asset.kind != MediaKind.video) return const [];
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) {
+      throw StateError('Cannot locate your home folder for video analysis.');
+    }
+    final cache = Platform.environment['XDG_CACHE_HOME'];
+    final cacheRoot = cache == null || cache.isEmpty
+        ? p.join(home, '.cache')
+        : cache;
+    final sourceStamp =
+        '${asset.path}:${asset.modifiedAt.microsecondsSinceEpoch}:${asset.size}';
+    final digest = sha1.convert(utf8.encode(sourceStamp)).toString();
+    final frameDirectory = Directory(
+      p.join(cacheRoot, 'gallery', 'video-analysis-frames'),
+    );
+    await frameDirectory.create(recursive: true);
+    final frames = [
+      for (var index = 0; index < 3; index++)
+        File(p.join(frameDirectory.path, '$digest-$index.jpg')),
+    ];
+    if (frames.every((frame) => frame.existsSync() && frame.lengthSync() > 0)) {
+      return frames.map((frame) => frame.path).toList(growable: false);
+    }
+
+    final probe = await Process.run('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      asset.path,
+    ]).timeout(const Duration(seconds: 8));
+    if (probe.exitCode != 0) {
+      throw ProcessException(
+        'ffprobe',
+        [asset.path],
+        probe.stderr.toString(),
+        probe.exitCode,
+      );
+    }
+    final duration = double.tryParse(probe.stdout.toString().trim());
+    if (duration == null || !duration.isFinite || duration <= 0) {
+      throw StateError('Could not read the duration of ${asset.name}.');
+    }
+
+    for (var index = 0; index < frames.length; index++) {
+      final timestamp = (duration * (index + 1) / (frames.length + 1))
+          .toStringAsFixed(3);
+      final result = await Process.run('ffmpeg', [
+        '-y',
+        '-ss',
+        timestamp,
+        '-i',
+        asset.path,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=640:-2',
+        '-q:v',
+        '3',
+        frames[index].path,
+      ]).timeout(const Duration(seconds: 20));
+      if (result.exitCode != 0 ||
+          !await frames[index].exists() ||
+          await frames[index].length() == 0) {
+        throw ProcessException(
+          'ffmpeg',
+          [asset.path, timestamp],
+          result.stderr.toString(),
+          result.exitCode,
+        );
+      }
+    }
+    return frames.map((frame) => frame.path).toList(growable: false);
   }
 
   Future<String?> videoThumbnail(MediaAsset asset) async {

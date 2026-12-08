@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -136,5 +137,75 @@ void main() {
     expect(pickerGrid, findsOneWidget);
     expect(find.text('photo-0.jpg'), findsWidgets);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('media preview auto-hides controls and resets zoom on release', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(library: _SampleLibrary(), chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    final mediaTile = find
+        .byWidgetPredicate(
+          (widget) => widget.runtimeType.toString() == '_MediaTile',
+        )
+        .first;
+    await tester.tap(mediaTile);
+    await tester.pump();
+
+    expect(find.byTooltip('Media actions'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (widget) => widget.runtimeType.toString() == '_DropdownChevron',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Ask AI about this item'), findsOneWidget);
+
+    final stage = tester.getRect(find.byType(Dialog).last);
+    final center = stage.center;
+    final headerOpacity = find.ancestor(
+      of: find.byTooltip('Media actions'),
+      matching: find.byType(AnimatedOpacity),
+    );
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.moveTo(center);
+    await tester.pump();
+    expect(tester.widget<AnimatedOpacity>(headerOpacity.first).opacity, 1);
+    await tester.tap(find.byTooltip('Media actions'));
+    await tester.pumpAndSettle();
+    final renameMenuItem = tester.widget<Text>(find.text('Rename'));
+    expect(renameMenuItem.style?.color, Colors.white);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await gesture.moveTo(Offset(stage.left + 20, center.dy));
+    await tester.pump(const Duration(milliseconds: 1500));
+    expect(tester.widget<AnimatedOpacity>(headerOpacity.first).opacity, 0);
+
+    await gesture.moveTo(center);
+    await gesture.down(center);
+    await gesture.up();
+    await gesture.down(center);
+    await gesture.up();
+    await gesture.down(center);
+    await gesture.moveTo(center.translate(60, -60));
+    await tester.pump();
+
+    var mediaTransform = tester.widget<Transform>(find.byType(Transform).last);
+    expect(mediaTransform.transform.getMaxScaleOnAxis(), greaterThan(1.5));
+    await gesture.up();
+    await tester.pump();
+    mediaTransform = tester.widget<Transform>(find.byType(Transform).last);
+    expect(mediaTransform.transform.getMaxScaleOnAxis(), 1);
+    expect(tester.takeException(), isNull);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Media actions'), findsNothing);
+    await gesture.removePointer();
   });
 }

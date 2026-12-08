@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../models/media_analysis.dart';
 import '../models/media_asset.dart';
 
 class ChatRecord {
@@ -74,7 +75,7 @@ class ChatStore {
     final database = await databaseFactoryFfi.openDatabase(
       _databasePath,
       options: OpenDatabaseOptions(
-        version: 2,
+        version: 7,
         onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
         onCreate: (db, version) async {
           await db.execute('''
@@ -91,9 +92,25 @@ class ChatStore {
             'CREATE INDEX messages_timestamp_idx ON messages(timestamp, id)',
           );
           await _createEmbeddingsTable(db);
+          await _createMediaAnalysesTable(db);
+          await _createMediaReferenceUsageTable(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) await _createEmbeddingsTable(db);
+          if (oldVersion < 3) {
+            await _createMediaAnalysesTable(db);
+          } else if (oldVersion < 4) {
+            await db.execute(
+              'ALTER TABLE media_analyses ADD COLUMN original_name TEXT',
+            );
+          }
+          if (oldVersion >= 3 && oldVersion < 5) {
+            await _addMediaAnalysisDetailColumns(db);
+          }
+          if (oldVersion >= 3 && oldVersion < 6) {
+            await _addMediaAnalysisTagColumns(db);
+          }
+          if (oldVersion < 7) await _createMediaReferenceUsageTable(db);
         },
       ),
     );
@@ -143,6 +160,126 @@ class ChatStore {
       'content_hash': _contentHash(indexedContent),
       'vector_json': jsonEncode(values),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<Map<String, MediaAnalysis>> loadMediaAnalyses() async {
+    final rows = await (await _database).query('media_analyses');
+    return {
+      for (final row in rows)
+        row['path']! as String: MediaAnalysis.fromRow(row),
+    };
+  }
+
+  Future<void> saveMediaAnalysis(MediaAnalysis analysis) async {
+    await (await _database).insert('media_analyses', {
+      'path': analysis.path,
+      'original_name': analysis.originalName,
+      'signature': analysis.signature,
+      'description': analysis.description,
+      'subject': analysis.subject,
+      'visual_prompt': analysis.visualPrompt,
+      'composition': analysis.composition,
+      'lighting': analysis.lighting,
+      'color_palette': analysis.colorPalette,
+      'camera_perspective': analysis.cameraPerspective,
+      'texture_details': analysis.textureDetails,
+      'scene_tags_json': jsonEncode(analysis.sceneTags),
+      'pose_tags_json': jsonEncode(analysis.poseTags),
+      'clothing_tags_json': jsonEncode(analysis.clothingTags),
+      'expression_tags_json': jsonEncode(analysis.expressionTags),
+      'subject_tags_json': jsonEncode(analysis.subjectTags),
+      'suggested_name': analysis.suggestedName,
+      'tags_json': jsonEncode(analysis.tags),
+      'confidence': analysis.confidence,
+      'photorealism_score': analysis.photorealismScore,
+      'visual_quality_score': analysis.visualQualityScore,
+      'error': analysis.error,
+      'analyzed_at': analysis.analyzedAt,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<Map<String, int>> loadMediaReferenceUsage() async {
+    final rows = await (await _database).query(
+      'media_reference_usage',
+      columns: ['path', 'use_count'],
+    );
+    return {
+      for (final row in rows) row['path']! as String: row['use_count']! as int,
+    };
+  }
+
+  Future<void> recordMediaReferencesUsed(Iterable<String> paths) async {
+    final uniquePaths = paths.toSet();
+    if (uniquePaths.isEmpty) return;
+    final database = await _database;
+    final usedAt = DateTime.now().toUtc().toIso8601String();
+    await database.transaction((transaction) async {
+      for (final path in uniquePaths) {
+        await transaction.rawInsert(
+          '''
+          INSERT INTO media_reference_usage (path, use_count, last_used_at)
+          VALUES (?, 1, ?)
+          ON CONFLICT(path) DO UPDATE SET
+            use_count = use_count + 1,
+            last_used_at = excluded.last_used_at
+          ''',
+          [path, usedAt],
+        );
+      }
+    });
+  }
+
+  Future<void> replaceMediaPath(String oldPath, String newPath) async {
+    final database = await _database;
+    await database.transaction((transaction) async {
+      final rows = await transaction.query(
+        'messages',
+        columns: ['id', 'media'],
+        where: 'media IS NOT NULL',
+      );
+      for (final row in rows) {
+        final value = row['media'];
+        if (value is! String) continue;
+        final decoded = jsonDecode(value);
+        if (decoded is! Map<String, dynamic>) continue;
+        var changed = false;
+        final attachments = decoded['attachments'];
+        if (attachments is List) {
+          decoded['attachments'] = attachments.map((path) {
+            if (path == oldPath) {
+              changed = true;
+              return newPath;
+            }
+            return path;
+          }).toList();
+        }
+        final generated = decoded['generated'];
+        if (generated is Map<String, dynamic> && generated['path'] == oldPath) {
+          generated['path'] = newPath;
+          generated['name'] = newPath.split(Platform.pathSeparator).last;
+          changed = true;
+        }
+        if (changed) {
+          await transaction.update(
+            'messages',
+            {'media': jsonEncode(decoded)},
+            where: 'id = ?',
+            whereArgs: [row['id']],
+          );
+        }
+      }
+      await transaction.delete(
+        'media_analyses',
+        where: 'path = ?',
+        whereArgs: [oldPath],
+      );
+      await transaction.update(
+        'media_reference_usage',
+        {'path': newPath},
+        where: 'path = ?',
+        whereArgs: [oldPath],
+      );
+    });
   }
 
   Future<ChatRecord> addMessage({
@@ -214,6 +351,74 @@ class ChatStore {
           message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
           content_hash TEXT NOT NULL,
           vector_json TEXT NOT NULL
+        )
+      ''');
+
+  static Future<void> _createMediaAnalysesTable(DatabaseExecutor db) =>
+      db.execute('''
+        CREATE TABLE media_analyses (
+          path TEXT PRIMARY KEY,
+          original_name TEXT,
+          signature TEXT NOT NULL,
+          description TEXT,
+          subject TEXT,
+          visual_prompt TEXT,
+          composition TEXT,
+          lighting TEXT,
+          color_palette TEXT,
+          camera_perspective TEXT,
+          texture_details TEXT,
+          scene_tags_json TEXT NOT NULL DEFAULT '[]',
+          pose_tags_json TEXT NOT NULL DEFAULT '[]',
+          clothing_tags_json TEXT NOT NULL DEFAULT '[]',
+          expression_tags_json TEXT NOT NULL DEFAULT '[]',
+          subject_tags_json TEXT NOT NULL DEFAULT '[]',
+          suggested_name TEXT,
+          tags_json TEXT NOT NULL,
+          confidence REAL,
+          photorealism_score REAL,
+          visual_quality_score REAL,
+          error TEXT,
+          analyzed_at TEXT NOT NULL
+        )
+      ''');
+
+  static Future<void> _addMediaAnalysisDetailColumns(
+    DatabaseExecutor db,
+  ) async {
+    for (final column in const [
+      'subject TEXT',
+      'visual_prompt TEXT',
+      'composition TEXT',
+      'lighting TEXT',
+      'color_palette TEXT',
+      'camera_perspective TEXT',
+      'texture_details TEXT',
+      'photorealism_score REAL',
+      'visual_quality_score REAL',
+    ]) {
+      await db.execute('ALTER TABLE media_analyses ADD COLUMN $column');
+    }
+  }
+
+  static Future<void> _addMediaAnalysisTagColumns(DatabaseExecutor db) async {
+    for (final column in const [
+      "scene_tags_json TEXT NOT NULL DEFAULT '[]'",
+      "pose_tags_json TEXT NOT NULL DEFAULT '[]'",
+      "clothing_tags_json TEXT NOT NULL DEFAULT '[]'",
+      "expression_tags_json TEXT NOT NULL DEFAULT '[]'",
+      "subject_tags_json TEXT NOT NULL DEFAULT '[]'",
+    ]) {
+      await db.execute('ALTER TABLE media_analyses ADD COLUMN $column');
+    }
+  }
+
+  static Future<void> _createMediaReferenceUsageTable(DatabaseExecutor db) =>
+      db.execute('''
+        CREATE TABLE media_reference_usage (
+          path TEXT PRIMARY KEY,
+          use_count INTEGER NOT NULL DEFAULT 0,
+          last_used_at TEXT NOT NULL
         )
       ''');
 

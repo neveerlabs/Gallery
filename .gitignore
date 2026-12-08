@@ -8,6 +8,17 @@
 /build/
 /coverage/
 
+# Local credentials, databases, and generated media
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+/generate/
+/Generated/
+
 # IDE and OS files
 .idea/
 .vscode/*
