@@ -293,6 +293,42 @@ class LocalLibrary {
     return imported;
   }
 
+  Future<List<MediaAsset>> importFilesToLocked(
+    String root,
+    List<String> paths,
+  ) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final lockedPath = p.join(rootPath, '.locked');
+    final lockedDirectory = Directory(lockedPath);
+    await lockedDirectory.create(recursive: true);
+    await _secureLockedDirectory(lockedPath);
+
+    final imported = <MediaAsset>[];
+    for (final sourcePath in paths) {
+      final source = File(sourcePath);
+      final normalizedSourcePath = p.normalize(p.absolute(sourcePath));
+      if (MediaAsset.kindForPath(sourcePath) == null ||
+          await FileSystemEntity.type(sourcePath, followLinks: false) !=
+              FileSystemEntityType.file) {
+        throw FileSystemException(
+          'This file is not a supported photo or video.',
+          sourcePath,
+        );
+      }
+      if (p.isWithin(rootPath, normalizedSourcePath) ||
+          p.equals(rootPath, normalizedSourcePath)) {
+        throw FileSystemException(
+          'Library files must be moved with the Locked Folder action.',
+          sourcePath,
+        );
+      }
+      final destination = _uniquePath(lockedPath, p.basename(sourcePath));
+      final copied = await source.copy(destination);
+      imported.add(await MediaAsset.fromFile(copied, root: rootPath));
+    }
+    return imported;
+  }
+
   Future<MediaAsset> rename(
     MediaAsset asset,
     String requestedName,
@@ -336,14 +372,73 @@ class LocalLibrary {
   }
 
   Future<void> moveToTrash(MediaAsset asset) async {
-    final result = await Process.run('gio', ['trash', asset.path]);
-    if (result.exitCode != 0) {
-      throw ProcessException(
-        'gio',
-        ['trash', asset.path],
-        result.stderr.toString(),
-        result.exitCode,
+    final source = File(asset.path);
+    if (await FileSystemEntity.type(asset.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw FileSystemException(
+        'The media file no longer exists or is not a regular file.',
+        asset.path,
       );
+    }
+
+    try {
+      final result = await Process.run('gio', ['trash', asset.path]);
+      if (result.exitCode == 0) return;
+    } on ProcessException {
+      // Use the freedesktop Trash directory when gio is unavailable.
+    }
+
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) {
+      throw StateError('Cannot locate your home folder for the desktop Trash.');
+    }
+    final dataHome = Platform.environment['XDG_DATA_HOME'];
+    final dataRoot = dataHome == null || dataHome.isEmpty
+        ? p.join(home, '.local', 'share')
+        : dataHome;
+    final trashRoot = p.join(dataRoot, 'Trash');
+    final filesDirectory = Directory(p.join(trashRoot, 'files'));
+    final infoDirectory = Directory(p.join(trashRoot, 'info'));
+    await filesDirectory.create(recursive: true);
+    await infoDirectory.create(recursive: true);
+
+    final destinationPath = _uniquePath(
+      filesDirectory.path,
+      p.basename(asset.path),
+    );
+    final trashName = p.basename(destinationPath);
+    final infoFile = File(p.join(infoDirectory.path, '$trashName.trashinfo'));
+    final deletion = DateTime.now();
+    final deletionDate =
+        '${deletion.year.toString().padLeft(4, '0')}-'
+        '${deletion.month.toString().padLeft(2, '0')}-'
+        '${deletion.day.toString().padLeft(2, '0')}T'
+        '${deletion.hour.toString().padLeft(2, '0')}:'
+        '${deletion.minute.toString().padLeft(2, '0')}:'
+        '${deletion.second.toString().padLeft(2, '0')}';
+    final encodedPath = Uri.encodeComponent(p.absolute(asset.path))
+        .replaceAll('%2F', '/');
+    await infoFile.writeAsString(
+      '[Trash Info]\nPath=$encodedPath\nDeletionDate=$deletionDate\n',
+      flush: true,
+    );
+
+    try {
+      await source.rename(destinationPath);
+    } on FileSystemException catch (renameError) {
+      try {
+        await source.copy(destinationPath);
+        await source.delete();
+      } on FileSystemException catch (copyError) {
+        final destination = File(destinationPath);
+        if (await destination.exists()) await destination.delete();
+        if (await infoFile.exists()) await infoFile.delete();
+        throw FileSystemException(
+          'Could not move this file to Trash: $renameError; '
+          'copy fallback failed: $copyError',
+          asset.path,
+        );
+      }
     }
   }
 

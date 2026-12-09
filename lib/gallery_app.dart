@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -101,6 +102,7 @@ class _GalleryHomeState extends State<GalleryHome>
   final _favorites = <String>{};
   final _selectedPaths = <String>{};
   final _messages = <_ChatMessage>[];
+  final _errorNotifications = <_ErrorNotification>[];
   final _attachments = <String>[];
   Map<String, MediaAnalysis> _analyses = {};
   _GallerySection _section = _GallerySection.photos;
@@ -112,8 +114,14 @@ class _GalleryHomeState extends State<GalleryHome>
   bool _scanning = false;
   bool _scanQueued = false;
   bool _chatOpen = false;
+  bool _pickingFiles = false;
+  bool _draggingSupportedFiles = false;
+  String? _toastMessage;
+  String? _toastCopyText;
+  bool _toastIsError = false;
   bool _lockedPinConfigured = false;
   bool _lockedUnlocked = false;
+  bool _lockedWindowUnfocused = false;
   bool _chatLoaded = false;
   bool _analysisCacheLoaded = false;
   bool _sending = false;
@@ -128,6 +136,7 @@ class _GalleryHomeState extends State<GalleryHome>
   final Set<String> _lockedAnalysisPaths = {};
   List<MediaAsset> _lockedAssets = [];
   Timer? _lockedIdleTimer;
+  Timer? _toastTimer;
   bool _lockedViewerOpen = false;
   StreamSubscription<FileSystemEvent>? _folderWatcher;
   Timer? _folderDebounce;
@@ -152,6 +161,7 @@ class _GalleryHomeState extends State<GalleryHome>
     );
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
     _lockedIdleTimer?.cancel();
+    _toastTimer?.cancel();
     _folderWatcher?.cancel();
     _folderDebounce?.cancel();
     _searchController.dispose();
@@ -203,7 +213,17 @@ class _GalleryHomeState extends State<GalleryHome>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _lockLockedFolder();
+    if (state == AppLifecycleState.resumed) {
+      _lockedWindowUnfocused = false;
+      _lockedIdleTimer?.cancel();
+      return;
+    }
+    if (_pickingFiles) return;
+    if (_section == _GallerySection.locked && _lockedUnlocked) {
+      final becameUnfocused = !_lockedWindowUnfocused;
+      _lockedWindowUnfocused = true;
+      if (becameUnfocused) _refreshLockedIdleTimer();
+    }
   }
 
   void _handleGlobalPointerEvent(PointerEvent event) {
@@ -221,16 +241,29 @@ class _GalleryHomeState extends State<GalleryHome>
   }
 
   void _refreshLockedIdleTimer() {
-    if (!_lockedUnlocked) return;
+    if (!_lockedUnlocked ||
+        _section != _GallerySection.locked ||
+        !_lockedWindowUnfocused ||
+        _pickingFiles) {
+      return;
+    }
     _lockedIdleTimer?.cancel();
     _lockedIdleTimer = Timer(
-      const Duration(minutes: 2),
-      _lockLockedFolder,
+      const Duration(minutes: 1),
+      () {
+        if (_lockedWindowUnfocused &&
+            _section == _GallerySection.locked &&
+            _lockedUnlocked &&
+            !_pickingFiles) {
+          _lockLockedFolder();
+        }
+      },
     );
   }
 
   void _lockLockedFolder() {
     _lockedIdleTimer?.cancel();
+    _lockedWindowUnfocused = false;
     if (!_lockedUnlocked && _lockedAssets.isEmpty) return;
     if (_lockedViewerOpen && mounted) {
       _lockedViewerOpen = false;
@@ -293,6 +326,7 @@ class _GalleryHomeState extends State<GalleryHome>
         _lockedPinConfigured = true;
         _lockedAssets = assets;
         _lockedUnlocked = true;
+        _lockedWindowUnfocused = false;
         _selectedPaths.clear();
       });
       _refreshLockedIdleTimer();
@@ -399,10 +433,16 @@ class _GalleryHomeState extends State<GalleryHome>
 
   void _startFolderWatcher(String root) {
     _folderWatcher?.cancel();
+    final lockedDirectory = p.normalize(p.absolute(p.join(root, '.locked')));
     _folderWatcher = Directory(root)
         .watch(recursive: true)
         .listen(
-          (_) {
+          (event) {
+            final changedPath = p.normalize(p.absolute(event.path));
+            if (p.equals(changedPath, lockedDirectory) ||
+                p.isWithin(lockedDirectory, changedPath)) {
+              return;
+            }
             _folderDebounce?.cancel();
             _folderDebounce = Timer(const Duration(milliseconds: 500), () {
               if (mounted && !_scanning) _scan();
@@ -490,35 +530,144 @@ class _GalleryHomeState extends State<GalleryHome>
       await _chooseRoot();
       return;
     }
+    if (_pickingFiles) return;
+    final lockedMode =
+        _section == _GallerySection.locked && _lockedUnlocked;
+    if (_section == _GallerySection.locked && !lockedMode) {
+      _showMessage('Unlock the Locked Folder before adding files.');
+      return;
+    }
+    List<String> paths;
+    _pickingFiles = true;
+    _lockedIdleTimer?.cancel();
     try {
       final result = await FilePicker.pickFiles(
-        dialogTitle: 'Add photos and videos to Gallery',
+        dialogTitle: lockedMode
+            ? 'Add photos and videos to Locked Folder'
+            : 'Add photos and videos to Gallery',
         type: FileType.custom,
         allowedExtensions: [
           ...MediaAsset.imageExtensions,
           ...MediaAsset.videoExtensions,
         ],
       );
-      final paths = result
+      paths = result
           .map((file) => file.path)
           .whereType<String>()
           .toList();
-      if (paths.isEmpty) return;
-      final imported = await _library.importFiles(root, paths);
-      await _scan();
-      if (mounted) {
-        _showMessage('${imported.length} media item(s) added.');
-      }
+    } catch (error) {
+      _showError('Could not choose media files: $error');
+      return;
+    } finally {
+      _pickingFiles = false;
+      if (mounted && _lockedUnlocked) _refreshLockedIdleTimer();
+    }
+    if (paths.isEmpty) return;
+    try {
+      await _importMediaPaths(root, paths, lockedMode: lockedMode);
     } catch (error) {
       _showError('Could not add media: $error');
     }
+  }
+
+  Future<void> _importMediaPaths(
+    String root,
+    List<String> paths, {
+    required bool lockedMode,
+  }) async {
+    if (lockedMode) {
+      if (!_lockedUnlocked) {
+        _showMessage('Unlock the Locked Folder before adding files.');
+        return;
+      }
+      final rootPath = p.normalize(p.absolute(root));
+      final lockedPath = p.join(rootPath, '.locked');
+      final internalPaths = <String>{};
+      final externalPaths = <String>[];
+      for (final path in paths) {
+        final normalizedPath = p.normalize(p.absolute(path));
+        if (p.isWithin(lockedPath, normalizedPath)) continue;
+        if (p.isWithin(rootPath, normalizedPath)) {
+          internalPaths.add(normalizedPath);
+        } else {
+          externalPaths.add(path);
+        }
+      }
+
+      final assetsByPath = {
+        for (final asset in _assets)
+          p.normalize(p.absolute(asset.path)): asset,
+      };
+      final assetsToLock = internalPaths
+          .map((path) => assetsByPath[path])
+          .whereType<MediaAsset>()
+          .toList(growable: false);
+      if (assetsToLock.length != internalPaths.length) {
+        throw FileSystemException(
+          'Could not find one or more selected library files.',
+          root,
+        );
+      }
+      final initialAssetPaths = _assets.map((asset) => asset.path).toSet();
+      if (assetsToLock.isNotEmpty) {
+        await _moveToLocked(assetsToLock);
+      }
+      final movedCount = assetsToLock
+          .where((asset) => !initialAssetPaths.contains(asset.path))
+          .length;
+      final imported = externalPaths.isEmpty
+          ? const <MediaAsset>[]
+          : await _library.importFilesToLocked(root, externalPaths);
+      final lockedAssets = await _library.listLocked(root, unlocked: true);
+      if (!mounted) return;
+      setState(() => _lockedAssets = lockedAssets);
+      final addedCount = movedCount + imported.length;
+      if (addedCount > 0) {
+        _showMessage('$addedCount media item(s) added to Locked Folder.');
+      }
+      return;
+    }
+    final imported = await _library.importFiles(root, paths);
+    if (mounted) _showMessage('${imported.length} media item(s) added');
+    await _scan();
+  }
+
+  void _handleDroppedFiles(List<String> paths) {
+    if (_section == _GallerySection.locked && !_lockedUnlocked) {
+      _showMessage('Unlock the Locked Folder before adding files.');
+      return;
+    }
+    final root = _root;
+    if (root == null) {
+      _showMessage('Choose a library folder before adding files.');
+      return;
+    }
+    final supportedPaths = paths
+        .where((path) => MediaAsset.kindForPath(path) != null)
+        .toList(growable: false);
+    if (supportedPaths.isEmpty) {
+      _showMessage('Drop supported photo or video files to add them.');
+      return;
+    }
+    unawaited(
+      _importMediaPaths(
+        root,
+        supportedPaths,
+        lockedMode: _section == _GallerySection.locked && _lockedUnlocked,
+      ).catchError((Object error) {
+        _showError('Could not add dropped media: $error');
+      }),
+    );
   }
 
   Future<void> _openSettings() async {
     _lockLockedFolder();
     await showDialog<void>(
       context: context,
-      builder: (context) => _SettingsDialog(library: _library),
+      builder: (context) => _SettingsDialog(
+        library: _library,
+        onError: _showError,
+      ),
     );
     if (mounted) {
       try {
@@ -674,6 +823,7 @@ class _GalleryHomeState extends State<GalleryHome>
         if (_lockedAnalysisPaths.contains(asset.path)) continue;
         _analysisFailed++;
         _analysisLastError = '$error';
+        _showError('AI analysis failed for ${asset.name}: $error');
         try {
           await _chatStore.saveMediaAnalysis(
             MediaAnalysis(
@@ -755,11 +905,7 @@ class _GalleryHomeState extends State<GalleryHome>
             onNavigate: (target) => Navigator.of(context).pop(target),
             onFavorite: () {
               if (lockedMode) return;
-              setState(() {
-                if (!_favorites.add(currentAsset.path)) {
-                  _favorites.remove(currentAsset.path);
-                }
-              });
+              _toggleFavorite(currentAsset);
             },
             onRename: () async {
               Navigator.of(context).pop();
@@ -781,6 +927,7 @@ class _GalleryHomeState extends State<GalleryHome>
               _openChat(contextAsset: currentAsset);
               Navigator.of(context).pop();
             },
+            onError: _showError,
           );
         },
       );
@@ -844,8 +991,8 @@ class _GalleryHomeState extends State<GalleryHome>
   }
 
   void _toggleSelectedFavorites() {
+    final allFavorited = _selectedPaths.every(_favorites.contains);
     setState(() {
-      final allFavorited = _selectedPaths.every(_favorites.contains);
       for (final path in _selectedPaths) {
         if (allFavorited) {
           _favorites.remove(path);
@@ -854,6 +1001,23 @@ class _GalleryHomeState extends State<GalleryHome>
         }
       }
     });
+    _showMessage(
+      allFavorited ? 'Removed from Favorites' : 'Added to Favorites',
+    );
+  }
+
+  void _toggleFavorite(MediaAsset asset) {
+    final wasFavorited = _favorites.contains(asset.path);
+    setState(() {
+      if (wasFavorited) {
+        _favorites.remove(asset.path);
+      } else {
+        _favorites.add(asset.path);
+      }
+    });
+    _showMessage(
+      wasFavorited ? 'Removed from Favorites' : 'Added to Favorites',
+    );
   }
 
   void _sendSelectedToChat() {
@@ -893,7 +1057,7 @@ class _GalleryHomeState extends State<GalleryHome>
         ],
       ),
     );
-    if (confirmed != true || !_lockedUnlocked) return;
+    if (confirmed != true || (lockedMode && !_lockedUnlocked)) return;
     final trashed = <String>{};
     final failures = <String>[];
     for (final asset in selected) {
@@ -914,10 +1078,11 @@ class _GalleryHomeState extends State<GalleryHome>
       }
       _selectedPaths.removeAll(trashed);
     });
+    final cachesPurged = await _purgeDeletedMedia(trashed.toSet());
     if (failures.isNotEmpty) {
       _showError('Could not move some items to Trash: ${failures.join('; ')}');
-    } else {
-      _showMessage('Moved ${trashed.length} item(s) to Trash.');
+    } else if (trashed.isNotEmpty && cachesPurged) {
+      _showMessage('Media deleted');
     }
   }
 
@@ -1005,7 +1170,7 @@ class _GalleryHomeState extends State<GalleryHome>
         'Could not lock some items: ${failures.join('; ')}',
       );
     } else {
-      _showMessage('Moved ${movedPaths.length} item(s) to Locked.');
+      _showMessage('Moved to Locked Folder');
     }
   }
 
@@ -1020,6 +1185,25 @@ class _GalleryHomeState extends State<GalleryHome>
           .toList(growable: false);
       if (paths.contains(message.generated?.path)) message.generated = null;
     }
+  }
+
+  Future<bool> _purgeDeletedMedia(Set<String> paths) async {
+    if (paths.isEmpty) return true;
+    var succeeded = true;
+    try {
+      await _chatStore.removeMediaReferences(paths);
+    } catch (error) {
+      succeeded = false;
+      _showError('Could not remove deleted media from local analysis cache: $error');
+    }
+    try {
+      await _library.removeSemanticIndexEntries(paths);
+    } catch (error) {
+      succeeded = false;
+      _showError('Could not remove deleted media from the search index: $error');
+    }
+    if (mounted) setState(() => _forgetAiReferences(paths));
+    return succeeded;
   }
 
   void _forgetLockedReferences(Set<String> paths) {
@@ -1072,7 +1256,7 @@ class _GalleryHomeState extends State<GalleryHome>
     if (failures.isNotEmpty) {
       _showError('Could not restore some items: ${failures.join('; ')}');
     } else {
-      _showMessage('Restored ${restored.length} item(s) to the library.');
+      _showMessage('Restored to Library');
     }
     if (restored.isNotEmpty) await _scan();
   }
@@ -1117,7 +1301,7 @@ class _GalleryHomeState extends State<GalleryHome>
           _selectedPaths.add(renamed.path);
         }
       });
-      _showMessage('Media renamed.');
+      _showMessage('Media renamed');
     } catch (error) {
       _showError('Could not rename media: $error');
     }
@@ -1153,7 +1337,8 @@ class _GalleryHomeState extends State<GalleryHome>
         }
         _selectedPaths.remove(asset.path);
       });
-      _showMessage('Moved to Trash.');
+      final cachesPurged = await _purgeDeletedMedia({asset.path});
+      if (cachesPurged) _showMessage('Media deleted');
     } catch (error) {
       _showError('Could not move media to Trash: $error');
     }
@@ -1272,6 +1457,7 @@ class _GalleryHomeState extends State<GalleryHome>
     } catch (error) {
       if (!mounted) return;
       setState(() => _messages.add(_ChatMessage.model('Gemini error: $error')));
+      _showError('Gemini request failed: $error');
       _scrollChatToEnd();
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -1287,6 +1473,8 @@ class _GalleryHomeState extends State<GalleryHome>
           _favorites.remove(action.asset.path);
           _selectedPaths.remove(action.asset.path);
         });
+        final cachesPurged = await _purgeDeletedMedia({action.asset.path});
+        if (cachesPurged) _showMessage('Media deleted');
       } else {
         final renamed = await _library.rename(
           action.asset,
@@ -1304,6 +1492,7 @@ class _GalleryHomeState extends State<GalleryHome>
             _selectedPaths.add(renamed.path);
           }
         });
+        _showMessage('Media renamed');
       }
       final message = _messages.lastWhere((item) => item.action == action);
       setState(() {
@@ -1332,12 +1521,61 @@ class _GalleryHomeState extends State<GalleryHome>
 
   void _showMessage(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+    _showToast(message, isError: false);
   }
 
-  void _showError(String message) => _showMessage(message);
+  void _showError(String message) {
+    if (!mounted) return;
+    setState(() {
+      _errorNotifications.insert(
+        0,
+        _ErrorNotification(message: message, timestamp: DateTime.now()),
+      );
+    });
+    _showToast(message, isError: true);
+  }
+
+  void _showToast(String message, {required bool isError}) {
+    final cleanMessage = message
+        .trim()
+        .replaceFirst(RegExp(r'\.+$'), '')
+        .trim();
+    _toastTimer?.cancel();
+    setState(() {
+      _toastMessage = cleanMessage.isEmpty
+          ? 'Something went wrong'
+          : cleanMessage;
+      _toastCopyText = message.trim();
+      _toastIsError = isError;
+    });
+    _toastTimer = Timer(
+      Duration(seconds: isError ? 8 : 4),
+      () {
+        if (mounted) setState(() => _toastMessage = null);
+      },
+    );
+  }
+
+  void _clearErrorNotifications() {
+    if (_errorNotifications.isNotEmpty) {
+      setState(_errorNotifications.clear);
+    }
+  }
+
+  Future<bool> _copyErrorToClipboard(String message) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: message));
+      return true;
+    } on PlatformException catch (error) {
+      _showError(
+        'Could not copy error message: ${error.message ?? error.code}',
+      );
+      return false;
+    } on MissingPluginException catch (error) {
+      _showError('Could not copy error message: $error');
+      return false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1346,6 +1584,45 @@ class _GalleryHomeState extends State<GalleryHome>
         ? _lockedAssets
         : results;
     final isDark = widget.darkMode;
+    final topBar = _TopBar(
+      searchController: _searchController,
+      searchFocus: _searchFocus,
+      onSearchChanged: _onSearchChanged,
+      darkMode: isDark,
+      onToggleTheme: widget.onToggleTheme ?? () {},
+      onAddMedia: _addMedia,
+      onOpenChat: _openChat,
+      onOpenLocked: _openLockedFolder,
+      lockedMode: _section == _GallerySection.locked,
+      lockedUnlocked: _lockedUnlocked,
+      onLockFolder: _lockLockedFolder,
+      errorNotifications: _errorNotifications,
+      onClearErrors: _clearErrorNotifications,
+      onCopyError: _copyErrorToClipboard,
+      analysisRunning: _analysisRunning,
+      analyzingName: _analysisCurrentName,
+      failedAnalyses: _analysisFailed,
+      analysisError: _analysisLastError,
+      onRetryAnalysis: _retryFailedMediaAnalysis,
+      selectedCount: _selectedPaths.length,
+      onSelectAll: () => setState(() {
+        if (_selectedPaths.length == selectionAssets.length) {
+          _selectedPaths.clear();
+        } else {
+          _selectedPaths
+            ..clear()
+            ..addAll(selectionAssets.map((asset) => asset.path));
+        }
+      }),
+      onClearSelection: _clearSelection,
+      onFavoriteSelected: _toggleSelectedFavorites,
+      onSendSelected: _sendSelectedToChat,
+      onTrashSelected: _trashSelected,
+      onRestoreSelected: _restoreSelected,
+      onMoveToLocked: () => _moveToLocked(
+        _assets.where((asset) => _selectedPaths.contains(asset.path)),
+      ),
+    );
     return Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.keyK, control: true): _FocusSearch(),
@@ -1366,13 +1643,33 @@ class _GalleryHomeState extends State<GalleryHome>
                 ? const Center(child: CircularProgressIndicator())
                 : Stack(
                     children: [
-                      Row(
-                        children: [
+                      DropTarget(
+                        onDragEntered: (_) {
+                          final canImport =
+                              _section != _GallerySection.locked ||
+                              _lockedUnlocked;
+                          setState(() => _draggingSupportedFiles = canImport);
+                        },
+                        onDragExited: (_) {
+                          if (_draggingSupportedFiles) {
+                            setState(() => _draggingSupportedFiles = false);
+                          }
+                        },
+                        onDragDone: (details) {
+                          setState(() => _draggingSupportedFiles = false);
+                          _handleDroppedFiles(
+                            details.files.map((file) => file.path).toList(),
+                          );
+                        },
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Row(
+                              children: [
                           _GalleryNavigation(
                             section: _section,
                             darkMode: isDark,
                             root: _root,
-                            lockedUnlocked: _lockedUnlocked,
                             onSelect: (section) {
                               _lockLockedFolder();
                               setState(() {
@@ -1381,57 +1678,13 @@ class _GalleryHomeState extends State<GalleryHome>
                               _selectedPaths.clear();
                               });
                             },
-                            onOpenLocked: _openLockedFolder,
                             onChooseRoot: _chooseRoot,
                             onSettings: _openSettings,
                           ),
                           Expanded(
                             child: Column(
                               children: [
-                                _TopBar(
-                                  searchController: _searchController,
-                                  searchFocus: _searchFocus,
-                                  onSearchChanged: _onSearchChanged,
-                                  darkMode: isDark,
-                                  onToggleTheme:
-                                      widget.onToggleTheme ?? () {},
-                                  onAddMedia: _addMedia,
-                                  onOpenChat: _openChat,
-                                  lockedMode:
-                                      _section == _GallerySection.locked,
-                                  onLockFolder: _lockLockedFolder,
-                                  analysisRunning: _analysisRunning,
-                                  analyzingName: _analysisCurrentName,
-                                  failedAnalyses: _analysisFailed,
-                                  analysisError: _analysisLastError,
-                                  onRetryAnalysis: _retryFailedMediaAnalysis,
-                                  selectedCount: _selectedPaths.length,
-                                  onSelectAll: () => setState(() {
-                                    if (_selectedPaths.length ==
-                                        selectionAssets.length) {
-                                      _selectedPaths.clear();
-                                    } else {
-                                      _selectedPaths
-                                        ..clear()
-                                        ..addAll(
-                                          selectionAssets.map(
-                                            (asset) => asset.path,
-                                          ),
-                                        );
-                                    }
-                                  }),
-                                  onClearSelection: _clearSelection,
-                                  onFavoriteSelected: _toggleSelectedFavorites,
-                                  onSendSelected: _sendSelectedToChat,
-                                  onTrashSelected: _trashSelected,
-                                  onRestoreSelected: _restoreSelected,
-                                  onMoveToLocked: () => _moveToLocked(
-                                    _assets.where(
-                                      (asset) =>
-                                          _selectedPaths.contains(asset.path),
-                                    ),
-                                  ),
-                                ),
+                                topBar,
                                 Expanded(
                                   child: _root == null
                                       ? _Welcome(
@@ -1508,11 +1761,7 @@ class _GalleryHomeState extends State<GalleryHome>
                                             }
                                           },
                                           onToggleFavorite: (asset) {
-                                            setState(() {
-                                              if (!_favorites.add(asset.path)) {
-                                                _favorites.remove(asset.path);
-                                              }
-                                            });
+                                            _toggleFavorite(asset);
                                           },
                                           onToggleSelection: _toggleSelection,
                                         ),
@@ -1520,7 +1769,18 @@ class _GalleryHomeState extends State<GalleryHome>
                               ],
                             ),
                           ),
-                        ],
+                              ],
+                            ),
+                            if (_draggingSupportedFiles)
+                              Positioned.fill(
+                                child: _DropZoneOverlay(
+                                  label: _section == _GallerySection.locked
+                                      ? 'Drop files to add to Locked Folder'
+                                      : 'Drop files to add to Gallery',
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                       if (_chatOpen)
                         Positioned(
@@ -1562,6 +1822,21 @@ class _GalleryHomeState extends State<GalleryHome>
                             onOpenGenerated: _openViewer,
                           ),
                         ),
+                      if (_toastMessage != null)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 22,
+                          child: Align(
+                            alignment: Alignment.bottomCenter,
+                            child: _CapsuleToast(
+                              message: _toastMessage!,
+                              copyMessage: _toastCopyText ?? _toastMessage!,
+                              isError: _toastIsError,
+                              onCopy: _copyErrorToClipboard,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
           ),
@@ -1571,6 +1846,82 @@ class _GalleryHomeState extends State<GalleryHome>
   }
 
   final _searchFocus = FocusNode();
+}
+
+class _DropZoneOverlay extends StatelessWidget {
+  const _DropZoneOverlay({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = theme.colorScheme.primary;
+    return IgnorePointer(
+      child: ColoredBox(
+        color: theme.colorScheme.scrim.withValues(alpha: .12),
+        child: Center(
+          child: CustomPaint(
+            painter: _DashedRoundedBorderPainter(color: color),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surface.withValues(alpha: .96),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.file_upload_outlined, color: color),
+                  const SizedBox(width: 12),
+                  Text(
+                    label,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DashedRoundedBorderPainter extends CustomPainter {
+  const _DashedRoundedBorderPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          Offset.zero & size,
+          const Radius.circular(16),
+        ),
+      );
+    final paint = Paint()
+      ..color = color.withValues(alpha: .75)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    for (final metric in path.computeMetrics()) {
+      for (var distance = 0.0; distance < metric.length; distance += 13) {
+        canvas.drawPath(
+          metric.extractPath(distance, math.min(distance + 7, metric.length)),
+          paint,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashedRoundedBorderPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 enum _GallerySection { photos, favorites, videos, generated, folders, locked }
@@ -1630,9 +1981,7 @@ class _GalleryNavigation extends StatelessWidget {
     required this.section,
     required this.darkMode,
     required this.root,
-    required this.lockedUnlocked,
     required this.onSelect,
-    required this.onOpenLocked,
     required this.onChooseRoot,
     required this.onSettings,
   });
@@ -1640,9 +1989,7 @@ class _GalleryNavigation extends StatelessWidget {
   final _GallerySection section;
   final bool darkMode;
   final String? root;
-  final bool lockedUnlocked;
   final ValueChanged<_GallerySection> onSelect;
-  final VoidCallback onOpenLocked;
   final VoidCallback onChooseRoot;
   final VoidCallback onSettings;
 
@@ -1809,58 +2156,6 @@ class _GalleryNavigation extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: EdgeInsets.fromLTRB(compact ? 9 : 12, 3, 10, 3),
-            child: Tooltip(
-              message: compact ? 'Locked' : '',
-              child: Material(
-                color: section == _GallerySection.locked
-                    ? (darkMode
-                          ? const Color(0xFF23272D)
-                          : const Color(0xFFE8EEF6))
-                    : Colors.transparent,
-                borderRadius: BorderRadius.circular(22),
-                child: InkWell(
-                  onTap: onOpenLocked,
-                  borderRadius: BorderRadius.circular(22),
-                  child: SizedBox(
-                    height: 46,
-                    child: Row(
-                      mainAxisAlignment: compact
-                          ? MainAxisAlignment.center
-                          : MainAxisAlignment.start,
-                      children: [
-                        SizedBox(
-                          width: compact ? width - 18 : 46,
-                          child: Icon(
-                            lockedUnlocked
-                                ? Icons.lock_open_rounded
-                                : Icons.lock_outline_rounded,
-                            size: 20,
-                            color: section == _GallerySection.locked
-                                ? (darkMode
-                                      ? const Color(0xFFA8C7FA)
-                                      : const Color(0xFF365D85))
-                                : secondary,
-                          ),
-                        ),
-                        if (!compact)
-                          Text(
-                            'Locked',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: section == _GallerySection.locked
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Padding(
             padding: EdgeInsets.fromLTRB(compact ? 9 : 12, 3, 10, 16),
             child: Tooltip(
               message: 'Settings',
@@ -1903,6 +2198,319 @@ class _GalleryNavigation extends StatelessWidget {
   }
 }
 
+class _ErrorNotification {
+  const _ErrorNotification({required this.message, required this.timestamp});
+
+  final String message;
+  final DateTime timestamp;
+}
+
+class _CopyErrorButton extends StatefulWidget {
+  const _CopyErrorButton({
+    required this.message,
+    required this.onCopy,
+    this.tooltip = 'Copy error',
+  });
+
+  final String message;
+  final Future<bool> Function(String) onCopy;
+  final String tooltip;
+
+  @override
+  State<_CopyErrorButton> createState() => _CopyErrorButtonState();
+}
+
+class _CopyErrorButtonState extends State<_CopyErrorButton> {
+  bool _copied = false;
+  Timer? _copiedTimer;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _copy() async {
+    if (!await widget.onCopy(widget.message) || !mounted) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: _copied ? 'Copied' : widget.tooltip,
+    visualDensity: VisualDensity.compact,
+    padding: EdgeInsets.zero,
+    constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+    onPressed: _copy,
+    icon: Icon(
+      _copied ? Icons.check_rounded : Icons.copy_rounded,
+      size: 15,
+    ),
+  );
+}
+
+class _ErrorNotificationButton extends StatelessWidget {
+  const _ErrorNotificationButton({
+    required this.notifications,
+    required this.onClear,
+    required this.onCopy,
+  });
+
+  final List<_ErrorNotification> notifications;
+  final VoidCallback onClear;
+  final Future<bool> Function(String) onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return MenuAnchor(
+      menuChildren: [
+        SizedBox(
+          width: 360,
+          height: 370,
+          child: _ErrorNotificationPanel(
+            notifications: notifications,
+            onClear: onClear,
+            onCopy: onCopy,
+          ),
+        ),
+      ],
+      builder: (context, controller, child) => Stack(
+        clipBehavior: Clip.none,
+        children: [
+          IconButton(
+            tooltip: 'Error notifications',
+            onPressed: controller.isOpen ? controller.close : controller.open,
+            icon: const Icon(Icons.notifications_none_rounded),
+          ),
+          if (notifications.isNotEmpty)
+            Positioned(
+              top: 5,
+              right: 4,
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 9, minHeight: 9),
+                padding: notifications.length > 9
+                    ? const EdgeInsets.symmetric(horizontal: 4, vertical: 1)
+                    : EdgeInsets.zero,
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.error,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: notifications.length > 9
+                    ? Text(
+                        notifications.length > 99
+                            ? '99+'
+                            : '${notifications.length}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onError,
+                          fontSize: 9,
+                        ),
+                      )
+                    : const SizedBox(width: 9, height: 9),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ErrorNotificationPanel extends StatelessWidget {
+  const _ErrorNotificationPanel({
+    required this.notifications,
+    required this.onClear,
+    required this.onCopy,
+  });
+
+  final List<_ErrorNotification> notifications;
+  final VoidCallback onClear;
+  final Future<bool> Function(String) onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surface,
+      borderRadius: BorderRadius.circular(16),
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border.all(color: theme.colorScheme.outlineVariant),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Error notifications',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Clear all',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: onClear,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 19),
+                ),
+              ],
+            ),
+            const Divider(height: 1),
+            const SizedBox(height: 6),
+            Expanded(
+              child: notifications.isEmpty
+                  ? Center(
+                      child: Text(
+                        'No errors recorded',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: notifications.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final item = notifications[index];
+                        return _ErrorNotificationRow(
+                          notification: item,
+                          onCopy: onCopy,
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ErrorNotificationRow extends StatefulWidget {
+  const _ErrorNotificationRow({
+    required this.notification,
+    required this.onCopy,
+  });
+
+  final _ErrorNotification notification;
+  final Future<bool> Function(String) onCopy;
+
+  @override
+  State<_ErrorNotificationRow> createState() => _ErrorNotificationRowState();
+}
+
+class _ErrorNotificationRowState extends State<_ErrorNotificationRow> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final timestamp = widget.notification.timestamp.toLocal().toString();
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.notification.message,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    timestamp.substring(0, 16),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (_hovering)
+              _CopyErrorButton(
+                message: widget.notification.message,
+                onCopy: widget.onCopy,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CapsuleToast extends StatelessWidget {
+  const _CapsuleToast({
+    required this.message,
+    required this.copyMessage,
+    required this.isError,
+    required this.onCopy,
+  });
+
+  final String message;
+  final String copyMessage;
+  final bool isError;
+  final Future<bool> Function(String) onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = isError
+        ? theme.colorScheme.errorContainer
+        : theme.colorScheme.inverseSurface;
+    final foreground = isError
+        ? theme.colorScheme.onErrorContainer
+        : theme.colorScheme.onInverseSurface;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 460),
+      child: Material(
+        color: color,
+        elevation: 8,
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          decoration: BoxDecoration(
+            border: isError
+                ? Border.all(color: theme.colorScheme.error.withValues(alpha: .4))
+                : null,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  message,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(color: foreground),
+                ),
+              ),
+              if (isError) ...[
+                const SizedBox(width: 5),
+                _CopyErrorButton(message: copyMessage, onCopy: onCopy),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.searchController,
@@ -1912,8 +2520,13 @@ class _TopBar extends StatelessWidget {
     required this.onToggleTheme,
     required this.onAddMedia,
     required this.onOpenChat,
+    required this.onOpenLocked,
     required this.lockedMode,
+    required this.lockedUnlocked,
     required this.onLockFolder,
+    required this.errorNotifications,
+    required this.onClearErrors,
+    required this.onCopyError,
     required this.analysisRunning,
     required this.analyzingName,
     required this.failedAnalyses,
@@ -1936,8 +2549,13 @@ class _TopBar extends StatelessWidget {
   final VoidCallback onToggleTheme;
   final VoidCallback onAddMedia;
   final VoidCallback onOpenChat;
+  final VoidCallback onOpenLocked;
   final bool lockedMode;
+  final bool lockedUnlocked;
   final VoidCallback onLockFolder;
+  final List<_ErrorNotification> errorNotifications;
+  final VoidCallback onClearErrors;
+  final Future<bool> Function(String) onCopyError;
   final bool analysisRunning;
   final String? analyzingName;
   final int failedAnalyses;
@@ -1966,7 +2584,78 @@ class _TopBar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 20),
       child: Row(
         children: [
-          if (selectedCount > 0) ...[
+          if (lockedMode) ...[
+            Expanded(
+              child: Text(
+                'Locked Folder • Private & excluded from AI',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (selectedCount > 0) ...[
+              Text(
+                '$selectedCount selected',
+                style: theme.textTheme.labelLarge,
+              ),
+              IconButton(
+                tooltip: 'Select all / Clear',
+                onPressed: onSelectAll,
+                icon: const Icon(Icons.select_all_rounded),
+              ),
+              IconButton(
+                tooltip: 'Clear selection',
+                onPressed: onClearSelection,
+                icon: const Icon(Icons.close_rounded),
+              ),
+              IconButton(
+                tooltip: 'Restore selected to Library',
+                onPressed: onRestoreSelected,
+                icon: const Icon(Icons.drive_file_move_outline),
+              ),
+              IconButton(
+                tooltip: 'Move selected to Trash',
+                onPressed: onTrashSelected,
+                style: IconButton.styleFrom(
+                  foregroundColor: theme.colorScheme.error,
+                ),
+                icon: const Icon(Icons.delete_outline_rounded),
+              ),
+            ],
+            if (lockedUnlocked) ...[
+              const SizedBox(width: 8),
+              FilledButton.tonalIcon(
+                onPressed: onAddMedia,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Add'),
+              ),
+            ],
+            IconButton(
+              tooltip: lockedUnlocked ? 'Lock folder' : 'Locked folder',
+              onPressed: lockedUnlocked ? onLockFolder : onOpenLocked,
+              icon: CustomPaint(
+                size: const Size(20, 20),
+                painter: _PadlockPainter(
+                  color: theme.colorScheme.onSurfaceVariant,
+                  unlocked: lockedUnlocked,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: darkMode ? 'Switch to light mode' : 'Switch to dark mode',
+              onPressed: onToggleTheme,
+              icon: Icon(
+                darkMode ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+              ),
+            ),
+            _ErrorNotificationButton(
+              notifications: errorNotifications,
+              onClear: onClearErrors,
+              onCopy: onCopyError,
+            ),
+          ] else if (selectedCount > 0) ...[
             IconButton(
               tooltip: 'Clear selection',
               onPressed: onClearSelection,
@@ -1983,29 +2672,21 @@ class _TopBar extends StatelessWidget {
               onPressed: onSelectAll,
               child: const Text('Select all / Clear'),
             ),
-            if (lockedMode)
-              TextButton.icon(
-                onPressed: onRestoreSelected,
-                icon: const Icon(Icons.drive_file_move_outline, size: 18),
-                label: const Text('Restore to Library'),
-              )
-            else ...[
-              TextButton.icon(
-                onPressed: onFavoriteSelected,
-                icon: const Icon(Icons.star_outline_rounded, size: 18),
-                label: const Text('Favorite'),
-              ),
-              TextButton.icon(
-                onPressed: onSendSelected,
-                icon: const Icon(Icons.auto_awesome_outlined, size: 18),
-                label: const Text('Send to Gemini Chat'),
-              ),
-              TextButton.icon(
-                onPressed: onMoveToLocked,
-                icon: const Icon(Icons.lock_outline_rounded, size: 18),
-                label: const Text('Move to Locked'),
-              ),
-            ],
+            TextButton.icon(
+              onPressed: onFavoriteSelected,
+              icon: const Icon(Icons.star_outline_rounded, size: 18),
+              label: const Text('Favorite'),
+            ),
+            TextButton.icon(
+              onPressed: onSendSelected,
+              icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+              label: const Text('Send to Gemini Chat'),
+            ),
+            TextButton.icon(
+              onPressed: onMoveToLocked,
+              icon: const Icon(Icons.lock, size: 18),
+              label: const Text('Move to Locked'),
+            ),
             TextButton.icon(
               onPressed: onTrashSelected,
               style: TextButton.styleFrom(
@@ -2014,20 +2695,10 @@ class _TopBar extends StatelessWidget {
               icon: const Icon(Icons.delete_outline_rounded, size: 18),
               label: const Text('Move to Trash'),
             ),
-          ] else if (lockedMode) ...[
-            const Icon(Icons.lock_outline_rounded, size: 20),
-            const SizedBox(width: 10),
-            Text(
-              'Locked Folder',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const Spacer(),
-            IconButton(
-              tooltip: 'Lock now',
-              onPressed: onLockFolder,
-              icon: const Icon(Icons.lock_rounded),
+            _ErrorNotificationButton(
+              notifications: errorNotifications,
+              onClear: onClearErrors,
+              onCopy: onCopyError,
             ),
           ] else ...[
             Expanded(
@@ -2148,11 +2819,27 @@ class _TopBar extends StatelessWidget {
               label: const Text('Add'),
             ),
             IconButton(
+              tooltip: lockedMode ? 'Lock folder' : 'Locked folder',
+              onPressed: lockedMode ? onLockFolder : onOpenLocked,
+              icon: CustomPaint(
+                size: const Size(18, 18),
+                painter: _PadlockPainter(
+                  color: theme.colorScheme.onSurfaceVariant,
+                  unlocked: lockedMode,
+                ),
+              ),
+            ),
+            IconButton(
               tooltip: darkMode ? 'Switch to light mode' : 'Switch to dark mode',
               onPressed: onToggleTheme,
               icon: Icon(
                 darkMode ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
               ),
+            ),
+            _ErrorNotificationButton(
+              notifications: errorNotifications,
+              onClear: onClearErrors,
+              onCopy: onCopyError,
             ),
             Tooltip(
               message: 'Open Gemini Assistant',
@@ -2460,25 +3147,26 @@ class _LockedGateState extends State<_LockedGate> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Center(
+    return Align(
+      alignment: const Alignment(0, -0.22),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 390),
+        constraints: const BoxConstraints(maxWidth: 380),
         child: Card(
-          margin: const EdgeInsets.all(24),
+          margin: EdgeInsets.zero,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(28, 30, 28, 25),
+            padding: const EdgeInsets.all(28),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 const FlutterLogo(size: 42),
-                const SizedBox(height: 17),
+                const SizedBox(height: 16),
                 Text(
                   _settingUp ? 'Set up Locked Folder' : 'Unlock Locked Folder',
                   style: theme.textTheme.titleLarge?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 16),
                 Text(
                   _settingUp
                       ? 'Choose a 4–6 digit PIN to protect access.'
@@ -2488,37 +3176,73 @@ class _LockedGateState extends State<_LockedGate> {
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
-                const SizedBox(height: 22),
-                TextField(
-                  controller: _pinController,
-                  autofocus: true,
-                  obscureText: true,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  maxLength: 6,
-                  decoration: InputDecoration(
-                    labelText: _settingUp ? 'New PIN' : 'PIN',
-                    counterText: '',
-                    prefixIcon: const Icon(Icons.lock_outline_rounded),
-                  ),
-                  onSubmitted: (_) {
-                    if (!_settingUp) _submit();
-                  },
-                ),
-                if (_settingUp)
-                  TextField(
-                    controller: _confirmationController,
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: TextField(
+                    controller: _pinController,
+                    autofocus: true,
                     obscureText: true,
                     keyboardType: TextInputType.number,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                     maxLength: 6,
-                    decoration: const InputDecoration(
-                      labelText: 'Confirm PIN',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(letterSpacing: 6),
+                    decoration: InputDecoration(
+                      labelText: _settingUp ? 'New PIN' : 'PIN',
                       counterText: '',
-                      prefixIcon: Icon(Icons.lock_reset_rounded),
+                      hintText: '••••',
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
                     ),
-                    onSubmitted: (_) => _submit(),
+                    onSubmitted: (_) {
+                      if (!_settingUp) _submit();
+                    },
                   ),
+                ),
+                if (_settingUp) ...[
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: TextField(
+                      controller: _confirmationController,
+                      obscureText: true,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      maxLength: 6,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(letterSpacing: 6),
+                      decoration: InputDecoration(
+                        labelText: 'Confirm PIN',
+                        counterText: '',
+                        hintText: '••••',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.primary,
+                          ),
+                        ),
+                      ),
+                      onSubmitted: (_) => _submit(),
+                    ),
+                  ),
+                ],
                 if (_error != null) ...[
                   const SizedBox(height: 9),
                   Text(
@@ -2560,25 +3284,29 @@ class _LockedEmpty extends StatelessWidget {
   final VoidCallback onLock;
 
   @override
-  Widget build(BuildContext context) => Center(
+  Widget build(BuildContext context) => Align(
+    alignment: const Alignment(0, -0.22),
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(
-          Icons.lock_outline_rounded,
-          size: 42,
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-        ),
-        const SizedBox(height: 14),
-        Text(
-          'No items in Locked Folder.',
-          style: Theme.of(context).textTheme.titleMedium,
+        CustomPaint(
+          size: const Size(36, 36),
+          painter: _PadlockPainter(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            unlocked: true,
+          ),
         ),
         const SizedBox(height: 12),
-        TextButton.icon(
-          onPressed: onLock,
-          icon: const Icon(Icons.lock_rounded),
-          label: const Text('Lock now'),
+        Text(
+          'Locked Folder is empty',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Move private photos or videos here from the gallery.',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         ),
       ],
     ),
@@ -2737,18 +3465,10 @@ class _MediaGridState extends State<_MediaGrid> {
         _dateOffsets.clear();
         var estimatedOffset = 0.0;
         for (final entry in groups.entries) {
-          final label = _galleryDayLabel(entry.key);
           _dateOffsets.add((
             offset: estimatedOffset,
             label: _galleryIndicatorLabel(entry.key),
           ));
-          estimatedOffset += 48;
-          slivers.add(
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: _DateHeaderDelegate(label),
-            ),
-          );
           final rows = _justifiedRows(
             entry.value,
             width,
@@ -2770,7 +3490,7 @@ class _MediaGridState extends State<_MediaGrid> {
             estimatedOffset += (shortLastRow
                     ? _justifiedRowHeight
                     : (width - gaps) / aspectSum) +
-                10;
+                5;
           }
           slivers.add(
             SliverList(
@@ -2792,9 +3512,6 @@ class _MediaGridState extends State<_MediaGrid> {
               }, childCount: rows.length),
             ),
           );
-          slivers.add(
-            const SliverToBoxAdapter(child: SizedBox(height: 5)),
-          );
         }
         return Stack(
           children: [
@@ -2814,7 +3531,7 @@ class _MediaGridState extends State<_MediaGrid> {
               ),
             ),
             Positioned(
-              top: 16,
+              top: 12,
               right: 18,
               child: IgnorePointer(
                 child: AnimatedOpacity(
@@ -2910,40 +3627,6 @@ class _MediaGridState extends State<_MediaGrid> {
   );
 }
 
-class _DateHeaderDelegate extends SliverPersistentHeaderDelegate {
-  const _DateHeaderDelegate(this.label);
-
-  final String label;
-
-  @override
-  double get minExtent => 48;
-
-  @override
-  double get maxExtent => 48;
-
-  @override
-  Widget build(
-    BuildContext context,
-    double shrinkOffset,
-    bool overlapsContent,
-  ) => Container(
-    color: Theme.of(context).scaffoldBackgroundColor,
-    alignment: Alignment.bottomLeft,
-    padding: const EdgeInsets.only(bottom: 11),
-    child: Text(
-      label,
-      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-        fontWeight: FontWeight.w600,
-        letterSpacing: -.2,
-      ),
-    ),
-  );
-
-  @override
-  bool shouldRebuild(covariant _DateHeaderDelegate oldDelegate) =>
-      label != oldDelegate.label;
-}
-
 List<List<MediaAsset>> _justifiedRows(
   List<MediaAsset> assets,
   double width,
@@ -2968,27 +3651,6 @@ List<List<MediaAsset>> _justifiedRows(
 
 double _fallbackAspect(MediaAsset asset) =>
     asset.kind == MediaKind.video ? 16 / 9 : 4 / 3;
-
-String _galleryDayLabel(DateTime day) {
-  final today = DateUtils.dateOnly(DateTime.now());
-  if (day == today) return 'Today';
-  if (day == today.subtract(const Duration(days: 1))) return 'Yesterday';
-  const months = [
-    'Jan',
-    'Feb',
-    'Mar',
-    'Apr',
-    'May',
-    'Jun',
-    'Jul',
-    'Aug',
-    'Sep',
-    'Oct',
-    'Nov',
-    'Dec',
-  ];
-  return '${months[day.month - 1]} ${day.day}, ${day.year}';
-}
 
 String _galleryIndicatorLabel(DateTime day) {
   final today = DateUtils.dateOnly(DateTime.now());
@@ -3176,7 +3838,6 @@ class _MediaTileState extends State<_MediaTile> {
                     ),
                   ),
                 ),
-              ),
             ],
           ),
         ),
@@ -3391,6 +4052,7 @@ class _MediaViewer extends StatefulWidget {
     required this.onMoveToLocked,
     required this.onRestore,
     required this.onAskAi,
+    required this.onError,
   });
 
   final MediaAsset asset;
@@ -3407,6 +4069,7 @@ class _MediaViewer extends StatefulWidget {
   final VoidCallback onMoveToLocked;
   final VoidCallback onRestore;
   final VoidCallback onAskAi;
+  final ValueChanged<String> onError;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
@@ -3764,8 +4427,7 @@ class _MediaViewerState extends State<_MediaViewer> {
 
   void _showPlaybackError(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(SnackBar(content: Text(message)));
+    widget.onError(message);
   }
 
   void _handleAction(_ViewerAction action) {
@@ -3981,7 +4643,7 @@ class _MediaViewerState extends State<_MediaViewer> {
                                     child: Row(
                                       children: [
                                         Icon(
-                                          Icons.lock_outline_rounded,
+                                          Icons.lock,
                                           color: Colors.white,
                                           size: 19,
                                         ),
@@ -5222,9 +5884,10 @@ class _MessageBubble extends StatelessWidget {
 }
 
 class _SettingsDialog extends StatefulWidget {
-  const _SettingsDialog({required this.library});
+  const _SettingsDialog({required this.library, required this.onError});
 
   final LocalLibrary library;
+  final ValueChanged<String> onError;
 
   @override
   State<_SettingsDialog> createState() => _SettingsDialogState();
@@ -5258,6 +5921,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         });
       }
     } catch (error) {
+      widget.onError('Could not read Gemini settings: $error');
       if (mounted) {
         setState(() {
           _error = '$error';
@@ -5290,6 +5954,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         });
       }
     } catch (error) {
+      widget.onError('Could not save Gemini settings: $error');
       if (mounted) setState(() => _error = '$error');
     }
   }
@@ -5300,6 +5965,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
       await widget.library.saveApiKeys(updated);
       if (mounted) setState(() => _keys = updated);
     } catch (error) {
+      widget.onError('Could not update Gemini settings: $error');
       if (mounted) setState(() => _error = '$error');
     }
   }
@@ -5434,4 +6100,60 @@ String _formatThumbnailDuration(Duration duration) {
         '${seconds.toString().padLeft(2, '0')}';
   }
   return '$minutes:${seconds.toString().padLeft(2, '0')}';
+}
+
+
+class _PadlockPainter extends CustomPainter {
+  const _PadlockPainter({required this.color, required this.unlocked});
+  final Color color;
+  final bool unlocked;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.7
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final w = size.width;
+    final h = size.height;
+    final body = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.18, h * 0.46, w * 0.64, h * 0.44),
+      const Radius.circular(3.5),
+    );
+    canvas.drawRRect(body, stroke);
+    final shackle = Path();
+    if (unlocked) {
+      shackle
+        ..moveTo(w * 0.32, h * 0.46)
+        ..lineTo(w * 0.32, h * 0.25)
+        ..arcToPoint(
+          Offset(w * 0.68, h * 0.25),
+          radius: Radius.circular(w * 0.18),
+        )
+        ..lineTo(w * 0.68, h * 0.33);
+    } else {
+      shackle
+        ..moveTo(w * 0.32, h * 0.46)
+        ..lineTo(w * 0.32, h * 0.31)
+        ..arcToPoint(
+          Offset(w * 0.68, h * 0.31),
+          radius: Radius.circular(w * 0.18),
+        )
+        ..lineTo(w * 0.68, h * 0.46);
+    }
+    canvas.drawPath(shackle, stroke);
+    canvas.drawCircle(
+      Offset(w * 0.5, h * 0.68),
+      1.4,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.fill,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_PadlockPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.unlocked != unlocked;
 }
