@@ -61,6 +61,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+    expect(find.text('Search library...'), findsOneWidget);
     expect(find.text('Your media, all in one place.'), findsOneWidget);
     expect(find.text('Choose media folder'), findsOneWidget);
 

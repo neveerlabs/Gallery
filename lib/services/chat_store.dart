@@ -282,6 +282,71 @@ class ChatStore {
     });
   }
 
+  Future<void> removeMediaReferences(Iterable<String> paths) async {
+    final removedPaths = paths.toSet();
+    if (removedPaths.isEmpty) return;
+    final database = await _database;
+    await database.transaction((transaction) async {
+      final rows = await transaction.query(
+        'messages',
+        columns: ['id', 'media'],
+        where: 'media IS NOT NULL',
+      );
+      final messagesWithRemovedMedia = <String>[];
+      for (final row in rows) {
+        final value = row['media'];
+        if (value is! String) continue;
+        final decoded = jsonDecode(value);
+        if (decoded is! Map<String, dynamic>) continue;
+        var changed = false;
+        final attachments = decoded['attachments'];
+        if (attachments is List) {
+          final filtered = attachments
+              .where((path) => !removedPaths.contains(path))
+              .toList();
+          changed = filtered.length != attachments.length;
+          decoded['attachments'] = filtered;
+        }
+        final generated = decoded['generated'];
+        if (generated is Map<String, dynamic> &&
+            removedPaths.contains(generated['path'])) {
+          decoded.remove('generated');
+          changed = true;
+        }
+        if (!changed) continue;
+        final media = decoded['attachments'] is List &&
+                (decoded['attachments'] as List).isNotEmpty ||
+            decoded.containsKey('generated');
+        await transaction.update(
+          'messages',
+          {'media': media ? jsonEncode(decoded) : null},
+          where: 'id = ?',
+          whereArgs: [row['id']],
+        );
+        messagesWithRemovedMedia.add(row['id']! as String);
+      }
+      for (final messageId in messagesWithRemovedMedia) {
+        await transaction.delete(
+          'message_embeddings',
+          where: 'message_id = ?',
+          whereArgs: [messageId],
+        );
+      }
+      for (final path in removedPaths) {
+        await transaction.delete(
+          'media_analyses',
+          where: 'path = ?',
+          whereArgs: [path],
+        );
+        await transaction.delete(
+          'media_reference_usage',
+          where: 'path = ?',
+          whereArgs: [path],
+        );
+      }
+    });
+  }
+
   Future<ChatRecord> addMessage({
     required String role,
     required String content,

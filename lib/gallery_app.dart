@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -20,15 +21,21 @@ import 'services/local_library.dart';
 
 const _ink = Color(0xFF20231F);
 const _muted = Color(0xFF70766E);
-const _line = Color(0xFFE7E8E3);
-const _paper = Color(0xFFFAFAF8);
 const _green = Color(0xFF456C4B);
+const _justifiedRowHeight = 190.0;
 
-class GalleryApp extends StatelessWidget {
+class GalleryApp extends StatefulWidget {
   const GalleryApp({super.key, this.library, this.chatStore});
 
   final LocalLibrary? library;
   final ChatStore? chatStore;
+
+  @override
+  State<GalleryApp> createState() => _GalleryAppState();
+}
+
+class _GalleryAppState extends State<GalleryApp> {
+  bool _darkMode = false;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -38,44 +45,66 @@ class GalleryApp extends StatelessWidget {
       useMaterial3: true,
       visualDensity: VisualDensity.compact,
       colorScheme: ColorScheme.fromSeed(
-        seedColor: _green,
-        surface: _paper,
-        brightness: Brightness.light,
+        seedColor: _darkMode ? const Color(0xFFA8C7FA) : _green,
+        surface: _darkMode ? const Color(0xFF191C20) : Colors.white,
+        brightness: _darkMode ? Brightness.dark : Brightness.light,
       ),
-      scaffoldBackgroundColor: const Color(0xFFF4F5F1),
-      fontFamily: null,
-      textTheme: ThemeData.light().textTheme.apply(
-        bodyColor: _ink,
-        displayColor: _ink,
-      ),
+      scaffoldBackgroundColor: _darkMode
+          ? const Color(0xFF111315)
+          : const Color(0xFFF8F9FA),
+      textTheme: (_darkMode ? ThemeData.dark() : ThemeData.light()).textTheme
+          .apply(
+            bodyColor: _darkMode ? const Color(0xFFE3E5E8) : _ink,
+            displayColor: _darkMode ? const Color(0xFFE3E5E8) : _ink,
+          ),
       snackBarTheme: const SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
       ),
     ),
-    home: GalleryHome(library: library, chatStore: chatStore),
+    home: GalleryHome(
+      library: widget.library,
+      chatStore: widget.chatStore,
+      darkMode: _darkMode,
+      onToggleTheme: () => setState(() => _darkMode = !_darkMode),
+    ),
   );
 }
 
 class GalleryHome extends StatefulWidget {
-  const GalleryHome({super.key, this.library, this.chatStore});
+  const GalleryHome({
+    super.key,
+    this.library,
+    this.chatStore,
+    this.darkMode = false,
+    this.onToggleTheme,
+  });
 
   final LocalLibrary? library;
   final ChatStore? chatStore;
+  final bool darkMode;
+  final VoidCallback? onToggleTheme;
 
   @override
   State<GalleryHome> createState() => _GalleryHomeState();
 }
 
-class _GalleryHomeState extends State<GalleryHome> {
+class _GalleryHomeState extends State<GalleryHome>
+    with WidgetsBindingObserver {
   late final _library = widget.library ?? LocalLibrary();
   late final _chatStore = widget.chatStore ?? ChatStore();
   late final _gemini = GeminiService(_library, chatStore: _chatStore);
   final _searchController = TextEditingController();
   final _chatController = TextEditingController();
   final _chatScrollController = ScrollController();
+  final _analysisNotifier =
+      ValueNotifier<Map<String, MediaAnalysis>>({});
   final _favorites = <String>{};
+  final _selectedPaths = <String>{};
   final _messages = <_ChatMessage>[];
   final _attachments = <String>[];
+  Map<String, MediaAnalysis> _analyses = {};
+  _GallerySection _section = _GallerySection.photos;
+  String? _selectedFolderPath;
   String? _root;
   MediaAsset? _chatContext;
   List<MediaAsset> _assets = [];
@@ -83,16 +112,23 @@ class _GalleryHomeState extends State<GalleryHome> {
   bool _scanning = false;
   bool _scanQueued = false;
   bool _chatOpen = false;
+  bool _lockedPinConfigured = false;
+  bool _lockedUnlocked = false;
   bool _chatLoaded = false;
+  bool _analysisCacheLoaded = false;
   bool _sending = false;
   bool _analysisRunning = false;
-  int _analysisCompleted = 0;
   int _analysisFailed = 0;
+  String? _analysisCurrentPath;
   String? _analysisCurrentName;
   String? _analysisLastError;
   int _cachedKeyCount = 0;
   final Queue<({MediaAsset asset, String root})> _analysisQueue = Queue();
   final Set<String> _analysisQueuedPaths = {};
+  final Set<String> _lockedAnalysisPaths = {};
+  List<MediaAsset> _lockedAssets = [];
+  Timer? _lockedIdleTimer;
+  bool _lockedViewerOpen = false;
   StreamSubscription<FileSystemEvent>? _folderWatcher;
   Timer? _folderDebounce;
   Future<void>? _chatLoadFuture;
@@ -100,16 +136,28 @@ class _GalleryHomeState extends State<GalleryHome> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    GestureBinding.instance.pointerRouter.addGlobalRoute(
+      _handleGlobalPointerEvent,
+    );
+    HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
     _initialize();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(
+      _handleGlobalPointerEvent,
+    );
+    HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+    _lockedIdleTimer?.cancel();
     _folderWatcher?.cancel();
     _folderDebounce?.cancel();
     _searchController.dispose();
     _chatController.dispose();
     _chatScrollController.dispose();
+    _analysisNotifier.dispose();
     super.dispose();
   }
 
@@ -117,6 +165,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     try {
       final root = await _library.readRoot();
       final keys = await _library.readApiKeys();
+      final hasLockedPin = await _library.hasLockedPin();
       var assets = <MediaAsset>[];
       if (root != null) {
         assets = await _library.scan(root);
@@ -125,6 +174,7 @@ class _GalleryHomeState extends State<GalleryHome> {
       if (mounted) {
         setState(() {
           _root = root;
+          _lockedPinConfigured = hasLockedPin;
           _cachedKeyCount = keys.length;
           _loading = false;
         });
@@ -150,6 +200,131 @@ class _GalleryHomeState extends State<GalleryHome> {
       _showError('Could not open Gallery settings: $error');
     }
   }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _lockLockedFolder();
+  }
+
+  void _handleGlobalPointerEvent(PointerEvent event) {
+    if (event is PointerDownEvent ||
+        event is PointerMoveEvent ||
+        event is PointerHoverEvent ||
+        event is PointerSignalEvent) {
+      _refreshLockedIdleTimer();
+    }
+  }
+
+  bool _handleGlobalKeyEvent(KeyEvent event) {
+    _refreshLockedIdleTimer();
+    return false;
+  }
+
+  void _refreshLockedIdleTimer() {
+    if (!_lockedUnlocked) return;
+    _lockedIdleTimer?.cancel();
+    _lockedIdleTimer = Timer(
+      const Duration(minutes: 2),
+      _lockLockedFolder,
+    );
+  }
+
+  void _lockLockedFolder() {
+    _lockedIdleTimer?.cancel();
+    if (!_lockedUnlocked && _lockedAssets.isEmpty) return;
+    if (_lockedViewerOpen && mounted) {
+      _lockedViewerOpen = false;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    }
+    if (!mounted) {
+      _lockedUnlocked = false;
+      _lockedAssets = [];
+      _selectedPaths.clear();
+      return;
+    }
+    setState(() {
+      _lockedUnlocked = false;
+      _lockedAssets = [];
+      _selectedPaths.clear();
+    });
+  }
+
+  Future<void> _openLockedFolder() async {
+    final root = _root;
+    if (root == null) {
+      _showMessage('Choose a library folder before opening Locked.');
+      return;
+    }
+    if (_section == _GallerySection.locked && _lockedUnlocked) return;
+    _lockLockedFolder();
+    try {
+      final hasPin = await _library.hasLockedPin();
+      if (!mounted) return;
+      setState(() {
+        _section = _GallerySection.locked;
+        _selectedFolderPath = null;
+        _selectedPaths.clear();
+        _searchController.clear();
+        _lockedPinConfigured = hasPin;
+      });
+    } catch (error) {
+      _showError('Could not read Locked Folder settings: $error');
+    }
+  }
+
+  Future<bool> _unlockLockedFolder(String pin, {required bool createPin}) async {
+    final root = _root;
+    if (root == null) return false;
+    try {
+      if (createPin) {
+        await _library.saveLockedPin(pin);
+      } else if (!await _library.verifyLockedPin(pin)) {
+        return false;
+      }
+      final assets = await _library.listLocked(root, unlocked: true);
+      final paths = assets.map((asset) => asset.path).toSet();
+      if (paths.isNotEmpty) {
+        await _chatStore.removeMediaReferences(paths);
+        await _library.removeSemanticIndexEntries(paths);
+      }
+      if (!mounted) return false;
+      setState(() {
+        _forgetLockedReferences(paths);
+        _lockedPinConfigured = true;
+        _lockedAssets = assets;
+        _lockedUnlocked = true;
+        _selectedPaths.clear();
+      });
+      _refreshLockedIdleTimer();
+      return true;
+    } catch (error) {
+      _showError('Could not unlock the Locked Folder: $error');
+      return false;
+    }
+  }
+
+  Future<bool> _confirmPinReset() async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Reset Locked Folder PIN?'),
+          content: const Text(
+            'You can set a new PIN after confirming. This does not delete '
+            'files in the Locked Folder.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Reset PIN'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
 
   Future<void> _loadChatHistory() {
     if (_chatLoaded) return Future<void>.value();
@@ -184,12 +359,42 @@ class _GalleryHomeState extends State<GalleryHome> {
     final query = _searchController.text.trim().toLowerCase();
     return _assets
         .where(
-          (asset) =>
-              query.isEmpty ||
-              asset.name.toLowerCase().contains(query) ||
-              asset.path.toLowerCase().contains(query),
+          (asset) {
+            final sectionMatches = switch (_section) {
+              _GallerySection.photos => true,
+              _GallerySection.favorites => _favorites.contains(asset.path),
+              _GallerySection.videos => asset.kind == MediaKind.video,
+              _GallerySection.generated => asset.kind == MediaKind.generated,
+              _GallerySection.folders => true,
+              _GallerySection.locked => false,
+            };
+            final queryMatches =
+                query.isEmpty ||
+                asset.name.toLowerCase().contains(query) ||
+                asset.path.toLowerCase().contains(query) ||
+                mediaAnalysisDocument(
+                  _analyses[asset.path],
+                ).toLowerCase().contains(query);
+            final folderMatches =
+                _selectedFolderPath == null ||
+                p.equals(p.dirname(asset.path), _selectedFolderPath!);
+            return sectionMatches && queryMatches && folderMatches;
+          },
         )
         .toList(growable: false);
+  }
+
+  Map<String, List<MediaAsset>> get _folderGroups {
+    final root = _root;
+    final groups = <String, List<MediaAsset>>{};
+    for (final asset in _filteredAssets) {
+      final directory = p.dirname(asset.path);
+      final name = root == null || p.equals(directory, root)
+          ? 'Root folder'
+          : p.relative(directory, from: root);
+      groups.putIfAbsent(name, () => []).add(asset);
+    }
+    return groups;
   }
 
   void _startFolderWatcher(String root) {
@@ -210,6 +415,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   Future<void> _chooseRoot() async {
+    _lockLockedFolder();
     try {
       final selected = await _library.chooseRoot();
       if (selected == null || selected.isEmpty || !mounted) return;
@@ -239,6 +445,9 @@ class _GalleryHomeState extends State<GalleryHome> {
       setState(() {
         _root = selected;
         _assets = [];
+        _selectedFolderPath = null;
+        _searchController.clear();
+        _selectedPaths.clear();
         _scanning = true;
       });
       await _scan();
@@ -306,6 +515,7 @@ class _GalleryHomeState extends State<GalleryHome> {
   }
 
   Future<void> _openSettings() async {
+    _lockLockedFolder();
     await showDialog<void>(
       context: context,
       builder: (context) => _SettingsDialog(library: _library),
@@ -335,6 +545,13 @@ class _GalleryHomeState extends State<GalleryHome> {
       final cached = await _chatStore.loadMediaAnalyses();
       var added = 0;
       for (final asset in assets) {
+        if (_lockedAnalysisPaths.contains(asset.path) ||
+            p.isWithin(
+              p.join(p.absolute(root), '.locked'),
+              p.absolute(asset.path),
+            )) {
+          continue;
+        }
         final existing = cached[asset.path];
         if (existing != null &&
             existing.signature == mediaSignature(asset) &&
@@ -355,7 +572,6 @@ class _GalleryHomeState extends State<GalleryHome> {
       }
       setState(() {
         if (!wasRunning) {
-          _analysisCompleted = 0;
           _analysisFailed = 0;
           _analysisLastError = null;
         }
@@ -377,9 +593,16 @@ class _GalleryHomeState extends State<GalleryHome> {
     while (mounted && _analysisQueue.isNotEmpty) {
       final item = _analysisQueue.removeFirst();
       final asset = item.asset;
-      if (mounted) setState(() => _analysisCurrentName = asset.name);
+      if (mounted) {
+        setState(() {
+          _analysisCurrentPath = asset.path;
+          _analysisCurrentName = asset.name;
+        });
+      }
       try {
+        if (_lockedAnalysisPaths.contains(asset.path)) continue;
         final analysis = await _gemini.analyzeMedia(asset);
+        if (_lockedAnalysisPaths.contains(asset.path)) continue;
         final renamed = await _library.renameFromAi(
           asset,
           analysis.suggestedName!,
@@ -421,6 +644,11 @@ class _GalleryHomeState extends State<GalleryHome> {
               if (_favorites.remove(asset.path)) {
                 _favorites.add(renamed.path);
               }
+              if (_selectedPaths.remove(asset.path)) {
+                _selectedPaths.add(renamed.path);
+              }
+              _analyses.remove(asset.path);
+              _analyses[renamed.path] = saved;
               if (_chatContext?.path == asset.path) _chatContext = renamed;
               for (final message in _messages) {
                 if (message.attachments.contains(asset.path)) {
@@ -439,8 +667,11 @@ class _GalleryHomeState extends State<GalleryHome> {
               }
             });
           }
+        } else if (mounted) {
+          setState(() => _analyses[saved.path] = saved);
         }
       } catch (error) {
+        if (_lockedAnalysisPaths.contains(asset.path)) continue;
         _analysisFailed++;
         _analysisLastError = '$error';
         try {
@@ -474,31 +705,17 @@ class _GalleryHomeState extends State<GalleryHome> {
         _analysisQueuedPaths.remove(asset.path);
         if (mounted) {
           setState(() {
-            _analysisCompleted++;
+            _analysisCurrentPath = null;
             _analysisCurrentName = null;
           });
         }
       }
     }
     if (!mounted) return;
-    final failed = _analysisFailed;
-    final error = _analysisLastError;
-    setState(() => _analysisRunning = false);
-    if (failed > 0) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text(
-              'Background AI analysis: ${_analysisCompleted - failed} succeeded, $failed failed. First error: $error',
-            ),
-            action: SnackBarAction(
-              label: 'Retry failed',
-              onPressed: _retryFailedMediaAnalysis,
-            ),
-          ),
-        );
-    }
+    setState(() {
+      _analysisCurrentPath = null;
+      _analysisRunning = false;
+    });
   }
 
   void _retryFailedMediaAnalysis() {
@@ -508,36 +725,356 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _openViewer(MediaAsset asset) async {
-    await showDialog<void>(
+  Future<void> _openViewer(
+    MediaAsset asset, {
+    bool lockedMode = false,
+  }) async {
+    if (!lockedMode) unawaited(_loadAnalysisCache());
+    var current = asset;
+    while (mounted && (!lockedMode || _lockedUnlocked)) {
+      final currentAsset = current;
+      final currentAssets = lockedMode ? _lockedAssets : _assets;
+      final next = await showDialog<MediaAsset>(
+        context: context,
+        barrierColor: const Color(0xFF0B0D0F),
+        builder: (context) {
+          final index = currentAssets.indexWhere(
+            (item) => item.path == currentAsset.path,
+          );
+          if (lockedMode) _lockedViewerOpen = true;
+          return _MediaViewer(
+            asset: currentAsset,
+            analysis: lockedMode ? null : _analyses[currentAsset.path],
+            analysisListenable: _analysisNotifier,
+            favorite: !lockedMode && _favorites.contains(currentAsset.path),
+            lockedMode: lockedMode,
+            previousAsset: index > 0 ? currentAssets[index - 1] : null,
+            nextAsset: index >= 0 && index < currentAssets.length - 1
+                ? currentAssets[index + 1]
+                : null,
+            onNavigate: (target) => Navigator.of(context).pop(target),
+            onFavorite: () {
+              if (lockedMode) return;
+              setState(() {
+                if (!_favorites.add(currentAsset.path)) {
+                  _favorites.remove(currentAsset.path);
+                }
+              });
+            },
+            onRename: () async {
+              Navigator.of(context).pop();
+              await _rename(currentAsset);
+            },
+            onTrash: () async {
+              Navigator.of(context).pop();
+              await _trash(currentAsset, lockedMode: lockedMode);
+            },
+            onMoveToLocked: () async {
+              Navigator.of(context).pop();
+              await _moveToLocked([currentAsset]);
+            },
+            onRestore: () async {
+              Navigator.of(context).pop();
+              await _restoreSelectedSingle(currentAsset);
+            },
+            onAskAi: () {
+              _openChat(contextAsset: currentAsset);
+              Navigator.of(context).pop();
+            },
+          );
+        },
+      );
+      if (lockedMode) _lockedViewerOpen = false;
+      if (next == null || next.path == current.path) break;
+      current = next;
+    }
+  }
+
+  Future<void> _restoreSelectedSingle(MediaAsset asset) async {
+    if (!_lockedUnlocked) return;
+    if (!_selectedPaths.contains(asset.path)) {
+      setState(() {
+        _selectedPaths
+          ..clear()
+          ..add(asset.path);
+      });
+    }
+    await _restoreSelected();
+  }
+
+  void _openChat({MediaAsset? contextAsset}) {
+    _lockLockedFolder();
+    setState(() {
+      if (contextAsset != null) _chatContext = contextAsset;
+      _chatOpen = true;
+    });
+    _loadChatHistory();
+  }
+
+  Future<void> _loadAnalysisCache() async {
+    if (_analysisCacheLoaded) return;
+    try {
+      final analyses = await _chatStore.loadMediaAnalyses();
+      if (!mounted) return;
+      setState(() {
+        _analyses = analyses;
+        _analysisCacheLoaded = true;
+        _analysisNotifier.value = analyses;
+      });
+    } catch (error) {
+      _showError('Could not load local media descriptions: $error');
+    }
+  }
+
+  void _onSearchChanged() {
+    setState(() {});
+    if (_searchController.text.trim().isNotEmpty) {
+      unawaited(_loadAnalysisCache());
+    }
+  }
+
+  void _toggleSelection(MediaAsset asset) {
+    setState(() {
+      if (!_selectedPaths.add(asset.path)) _selectedPaths.remove(asset.path);
+    });
+  }
+
+  void _clearSelection() {
+    if (_selectedPaths.isNotEmpty) setState(_selectedPaths.clear);
+  }
+
+  void _toggleSelectedFavorites() {
+    setState(() {
+      final allFavorited = _selectedPaths.every(_favorites.contains);
+      for (final path in _selectedPaths) {
+        if (allFavorited) {
+          _favorites.remove(path);
+        } else {
+          _favorites.add(path);
+        }
+      }
+    });
+  }
+
+  void _sendSelectedToChat() {
+    if (_section == _GallerySection.locked || _selectedPaths.isEmpty) return;
+    setState(() {
+      _attachments
+        ..clear()
+        ..addAll(_selectedPaths);
+      _selectedPaths.clear();
+    });
+    _openChat();
+  }
+
+  Future<void> _trashSelected() async {
+    final lockedMode = _section == _GallerySection.locked;
+    final sourceAssets = lockedMode ? _lockedAssets : _assets;
+    final selected = sourceAssets
+        .where((asset) => _selectedPaths.contains(asset.path))
+        .toList(growable: false);
+    if (selected.isEmpty) return;
+    final confirmed = await showDialog<bool>(
       context: context,
-      barrierColor: Colors.black87,
-      builder: (context) => _MediaViewer(
-        asset: asset,
-        favorite: _favorites.contains(asset.path),
-        onFavorite: () {
-          setState(() {
-            if (!_favorites.add(asset.path)) _favorites.remove(asset.path);
-          });
-        },
-        onRename: () async {
-          Navigator.of(context).pop();
-          await _rename(asset);
-        },
-        onTrash: () async {
-          Navigator.of(context).pop();
-          await _trash(asset);
-        },
-        onAskAi: () {
-          setState(() {
-            _chatContext = asset;
-            _chatOpen = true;
-          });
-          _loadChatHistory();
-          Navigator.of(context).pop();
-        },
+      builder: (context) => AlertDialog(
+        title: const Text('Move selected items to Trash?'),
+        content: Text(
+          '${selected.length} item(s) will be moved to the desktop Trash.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Move to Trash'),
+          ),
+        ],
       ),
     );
+    if (confirmed != true || !_lockedUnlocked) return;
+    final trashed = <String>{};
+    final failures = <String>[];
+    for (final asset in selected) {
+      try {
+        await _library.moveToTrash(asset);
+        trashed.add(asset.path);
+      } catch (error) {
+        failures.add('${asset.name}: $error');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      if (lockedMode) {
+        _lockedAssets.removeWhere((asset) => trashed.contains(asset.path));
+      } else {
+        _assets.removeWhere((asset) => trashed.contains(asset.path));
+        _favorites.removeAll(trashed);
+      }
+      _selectedPaths.removeAll(trashed);
+    });
+    if (failures.isNotEmpty) {
+      _showError('Could not move some items to Trash: ${failures.join('; ')}');
+    } else {
+      _showMessage('Moved ${trashed.length} item(s) to Trash.');
+    }
+  }
+
+  Future<void> _moveToLocked(Iterable<MediaAsset> items) async {
+    final root = _root;
+    final selected = items.toList(growable: false);
+    if (root == null || selected.isEmpty) return;
+    if (_sending ||
+        selected.any((asset) => asset.path == _analysisCurrentPath)) {
+      _showMessage(
+        'Wait for the current AI operation on this media to finish before locking it.',
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          'Move ${selected.length} item(s) to Locked?',
+        ),
+        content: const Text(
+          'Locked items are hidden from the library and excluded from AI '
+          'analysis, search, and chat attachments.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Move to Locked'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (_sending ||
+        selected.any((asset) => asset.path == _analysisCurrentPath)) {
+      _showMessage(
+        'Wait for the current AI operation on these items to finish before locking them.',
+      );
+      return;
+    }
+
+    final sourcePaths = selected.map((asset) => asset.path).toSet();
+    _lockedAnalysisPaths.addAll(sourcePaths);
+    _analysisQueue.removeWhere(
+      (item) => sourcePaths.contains(item.asset.path),
+    );
+    _analysisQueuedPaths.removeAll(sourcePaths);
+    final movedPaths = <String>{};
+    final purgedPaths = <String>{};
+    final failures = <String>[];
+    for (final asset in selected) {
+      try {
+        await _chatStore.removeMediaReferences([asset.path]);
+        purgedPaths.add(asset.path);
+        await _library.removeSemanticIndexEntries([asset.path]);
+        await _library.moveToLocked(asset, root);
+        movedPaths.add(asset.path);
+      } catch (error) {
+        if (!movedPaths.contains(asset.path)) {
+          _lockedAnalysisPaths.remove(asset.path);
+        }
+        failures.add('${asset.name}: $error');
+      }
+    }
+
+    if (purgedPaths.isNotEmpty && mounted) {
+      setState(() {
+        _assets.removeWhere((asset) => movedPaths.contains(asset.path));
+        _selectedPaths.removeAll(movedPaths);
+        _favorites.removeAll(movedPaths);
+        _forgetAiReferences(purgedPaths);
+      });
+    }
+    if (purgedPaths.difference(movedPaths).isNotEmpty &&
+        _cachedKeyCount > 0) {
+      unawaited(_queueMediaAnalysis(root, _assets));
+    }
+    if (!mounted) return;
+    if (failures.isNotEmpty) {
+      _showError(
+        'Could not lock some items: ${failures.join('; ')}',
+      );
+    } else {
+      _showMessage('Moved ${movedPaths.length} item(s) to Locked.');
+    }
+  }
+
+  void _forgetAiReferences(Set<String> paths) {
+    _analyses.removeWhere((path, _) => paths.contains(path));
+    _analysisNotifier.value = Map.of(_analyses);
+    _attachments.removeWhere(paths.contains);
+    if (paths.contains(_chatContext?.path)) _chatContext = null;
+    for (final message in _messages) {
+      message.attachments = message.attachments
+          .where((path) => !paths.contains(path))
+          .toList(growable: false);
+      if (paths.contains(message.generated?.path)) message.generated = null;
+    }
+  }
+
+  void _forgetLockedReferences(Set<String> paths) {
+    _favorites.removeAll(paths);
+    _forgetAiReferences(paths);
+  }
+
+  Future<void> _restoreSelected() async {
+    final root = _root;
+    final selected = _lockedAssets
+        .where((asset) => _selectedPaths.contains(asset.path))
+        .toList(growable: false);
+    if (root == null || selected.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Restore ${selected.length} item(s)?'),
+        content: const Text(
+          'Restored media will appear in the main library and may be analyzed '
+          'by Gemini if background analysis is enabled.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Restore to Library'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    final restored = <String>{};
+    final failures = <String>[];
+    for (final asset in selected) {
+      try {
+        await _library.restoreFromLocked(asset, root);
+        restored.add(asset.path);
+      } catch (error) {
+        failures.add('${asset.name}: $error');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _lockedAssets.removeWhere((asset) => restored.contains(asset.path));
+      _selectedPaths.removeAll(restored);
+    });
+    if (failures.isNotEmpty) {
+      _showError('Could not restore some items: ${failures.join('; ')}');
+    } else {
+      _showMessage('Restored ${restored.length} item(s) to the library.');
+    }
+    if (restored.isNotEmpty) await _scan();
   }
 
   Future<void> _rename(MediaAsset asset) async {
@@ -575,6 +1112,10 @@ class _GalleryHomeState extends State<GalleryHome> {
         _assets = _assets
             .map((item) => item.path == asset.path ? renamed : item)
             .toList();
+        if (_favorites.remove(asset.path)) _favorites.add(renamed.path);
+        if (_selectedPaths.remove(asset.path)) {
+          _selectedPaths.add(renamed.path);
+        }
       });
       _showMessage('Media renamed.');
     } catch (error) {
@@ -582,7 +1123,7 @@ class _GalleryHomeState extends State<GalleryHome> {
     }
   }
 
-  Future<void> _trash(MediaAsset asset) async {
+  Future<void> _trash(MediaAsset asset, {bool lockedMode = false}) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -604,8 +1145,13 @@ class _GalleryHomeState extends State<GalleryHome> {
     try {
       await _library.moveToTrash(asset);
       setState(() {
-        _assets.removeWhere((item) => item.path == asset.path);
-        _favorites.remove(asset.path);
+        if (lockedMode) {
+          _lockedAssets.removeWhere((item) => item.path == asset.path);
+        } else {
+          _assets.removeWhere((item) => item.path == asset.path);
+          _favorites.remove(asset.path);
+        }
+        _selectedPaths.remove(asset.path);
       });
       _showMessage('Moved to Trash.');
     } catch (error) {
@@ -739,6 +1285,7 @@ class _GalleryHomeState extends State<GalleryHome> {
         setState(() {
           _assets.removeWhere((item) => item.path == action.asset.path);
           _favorites.remove(action.asset.path);
+          _selectedPaths.remove(action.asset.path);
         });
       } else {
         final renamed = await _library.rename(
@@ -750,6 +1297,12 @@ class _GalleryHomeState extends State<GalleryHome> {
           _assets = _assets
               .map((item) => item.path == action.asset.path ? renamed : item)
               .toList();
+          if (_favorites.remove(action.asset.path)) {
+            _favorites.add(renamed.path);
+          }
+          if (_selectedPaths.remove(action.asset.path)) {
+            _selectedPaths.add(renamed.path);
+          }
         });
       }
       final message = _messages.lastWhere((item) => item.action == action);
@@ -789,6 +1342,10 @@ class _GalleryHomeState extends State<GalleryHome> {
   @override
   Widget build(BuildContext context) {
     final results = _filteredAssets;
+    final selectionAssets = _section == _GallerySection.locked
+        ? _lockedAssets
+        : results;
+    final isDark = widget.darkMode;
     return Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.keyK, control: true): _FocusSearch(),
@@ -809,41 +1366,159 @@ class _GalleryHomeState extends State<GalleryHome> {
                 ? const Center(child: CircularProgressIndicator())
                 : Stack(
                     children: [
-                      Column(
+                      Row(
                         children: [
-                          _TopBar(
+                          _GalleryNavigation(
+                            section: _section,
+                            darkMode: isDark,
                             root: _root,
-                            searchController: _searchController,
-                            searchFocus: _searchFocus,
-                            onSearchChanged: () => setState(() {}),
+                            lockedUnlocked: _lockedUnlocked,
+                            onSelect: (section) {
+                              _lockLockedFolder();
+                              setState(() {
+                              _section = section;
+                              _selectedFolderPath = null;
+                              _selectedPaths.clear();
+                              });
+                            },
+                            onOpenLocked: _openLockedFolder,
                             onChooseRoot: _chooseRoot,
                             onSettings: _openSettings,
                           ),
                           Expanded(
-                            child: _root == null
-                                ? _Welcome(
-                                    onChooseFolder: _chooseRoot,
-                                    onAddMedia: _addMedia,
-                                  )
-                                : results.isEmpty
-                                ? _EmptyLibrary(
-                                    searching:
-                                        _searchController.text.isNotEmpty,
-                                    onAddMedia: _addMedia,
-                                    onRefresh: _scan,
-                                  )
-                                : _MediaGrid(
-                                    assets: results,
-                                    favorites: _favorites,
-                                    onOpen: _openViewer,
-                                    onToggleFavorite: (asset) {
-                                      setState(() {
-                                        if (!_favorites.add(asset.path)) {
-                                          _favorites.remove(asset.path);
-                                        }
-                                      });
-                                    },
+                            child: Column(
+                              children: [
+                                _TopBar(
+                                  searchController: _searchController,
+                                  searchFocus: _searchFocus,
+                                  onSearchChanged: _onSearchChanged,
+                                  darkMode: isDark,
+                                  onToggleTheme:
+                                      widget.onToggleTheme ?? () {},
+                                  onAddMedia: _addMedia,
+                                  onOpenChat: _openChat,
+                                  lockedMode:
+                                      _section == _GallerySection.locked,
+                                  onLockFolder: _lockLockedFolder,
+                                  analysisRunning: _analysisRunning,
+                                  analyzingName: _analysisCurrentName,
+                                  failedAnalyses: _analysisFailed,
+                                  analysisError: _analysisLastError,
+                                  onRetryAnalysis: _retryFailedMediaAnalysis,
+                                  selectedCount: _selectedPaths.length,
+                                  onSelectAll: () => setState(() {
+                                    if (_selectedPaths.length ==
+                                        selectionAssets.length) {
+                                      _selectedPaths.clear();
+                                    } else {
+                                      _selectedPaths
+                                        ..clear()
+                                        ..addAll(
+                                          selectionAssets.map(
+                                            (asset) => asset.path,
+                                          ),
+                                        );
+                                    }
+                                  }),
+                                  onClearSelection: _clearSelection,
+                                  onFavoriteSelected: _toggleSelectedFavorites,
+                                  onSendSelected: _sendSelectedToChat,
+                                  onTrashSelected: _trashSelected,
+                                  onRestoreSelected: _restoreSelected,
+                                  onMoveToLocked: () => _moveToLocked(
+                                    _assets.where(
+                                      (asset) =>
+                                          _selectedPaths.contains(asset.path),
+                                    ),
                                   ),
+                                ),
+                                Expanded(
+                                  child: _root == null
+                                      ? _Welcome(
+                                          onChooseFolder: _chooseRoot,
+                                          onAddMedia: _addMedia,
+                                        )
+                                      : _section == _GallerySection.locked
+                                      ? _lockedUnlocked
+                                            ? _lockedAssets.isEmpty
+                                                  ? _LockedEmpty(
+                                                      onLock:
+                                                          _lockLockedFolder,
+                                                    )
+                                                  : _MediaGrid(
+                                                      assets: _lockedAssets,
+                                                      favorites: const {},
+                                                      selectedPaths:
+                                                          _selectedPaths,
+                                                      lockedMode: true,
+                                                      onOpen: (asset) {
+                                                        if (_selectedPaths
+                                                            .isNotEmpty) {
+                                                          _toggleSelection(
+                                                            asset,
+                                                          );
+                                                        } else {
+                                                          _openViewer(
+                                                            asset,
+                                                            lockedMode: true,
+                                                          );
+                                                        }
+                                                      },
+                                                      onToggleFavorite:
+                                                          (_) {},
+                                                      onToggleSelection:
+                                                          _toggleSelection,
+                                                    )
+                                            : _LockedGate(
+                                                needsSetup:
+                                                    !_lockedPinConfigured,
+                                                onSubmit: _unlockLockedFolder,
+                                                onResetPin: _confirmPinReset,
+                                              )
+                                      : _section == _GallerySection.folders
+                                      ? _FolderCollections(
+                                          folders: _folderGroups,
+                                          onOpenFolder: (folder) {
+                                            setState(() {
+                                              _section = _GallerySection.photos;
+                                              _selectedFolderPath =
+                                                  folder == 'Root folder'
+                                                  ? _root
+                                                  : p.join(_root!, folder);
+                                              _searchController.clear();
+                                            });
+                                          },
+                                        )
+                                      : results.isEmpty
+                                      ? _EmptyLibrary(
+                                          searching:
+                                              _searchController.text.isNotEmpty,
+                                          onAddMedia: _addMedia,
+                                          onRefresh: _scan,
+                                        )
+                                      : _MediaGrid(
+                                          assets: results,
+                                          favorites: _favorites,
+                                          selectedPaths: _selectedPaths,
+                                          onOpen: (asset) {
+                                            if (_selectedPaths.isNotEmpty) {
+                                              _toggleSelection(asset);
+                                            } else {
+                                              _openViewer(asset);
+                                            }
+                                          },
+                                          onToggleFavorite: (asset) {
+                                            setState(() {
+                                              if (!_favorites.add(asset.path)) {
+                                                _favorites.remove(asset.path);
+                                              }
+                                            });
+                                          },
+                                          onToggleSelection: _toggleSelection,
+                                        ),
+                                ),
+                              ],
+                            ),
                           ),
                         ],
                       ),
@@ -887,31 +1562,6 @@ class _GalleryHomeState extends State<GalleryHome> {
                             onOpenGenerated: _openViewer,
                           ),
                         ),
-                      if (_analysisRunning)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: const Tooltip(
-                            message: 'AI is analyzing your media',
-                            child: _MediaAnalysisProgress(),
-                          ),
-                        ),
-                      if (!_chatOpen)
-                        Positioned(
-                          right: 22,
-                          bottom: 22,
-                          child: FloatingActionButton.extended(
-                            onPressed: () {
-                              setState(() => _chatOpen = true);
-                              _loadChatHistory();
-                            },
-                            icon: const Icon(Icons.auto_awesome),
-                            label: const Text('Gemini'),
-                            backgroundColor: _ink,
-                            foregroundColor: Colors.white,
-                          ),
-                        ),
                     ],
                   ),
           ),
@@ -922,6 +1572,8 @@ class _GalleryHomeState extends State<GalleryHome> {
 
   final _searchFocus = FocusNode();
 }
+
+enum _GallerySection { photos, favorites, videos, generated, folders, locked }
 
 class _FocusSearch extends Intent {
   const _FocusSearch();
@@ -973,101 +1625,553 @@ class _ChatMessage {
   MediaAsset? generated;
 }
 
-class _MediaAnalysisProgress extends StatelessWidget {
-  const _MediaAnalysisProgress();
-
-  @override
-  Widget build(BuildContext context) =>
-      const SizedBox(height: 2, child: LinearProgressIndicator(minHeight: 2));
-}
-
-class _TopBar extends StatelessWidget {
-  const _TopBar({
+class _GalleryNavigation extends StatelessWidget {
+  const _GalleryNavigation({
+    required this.section,
+    required this.darkMode,
     required this.root,
-    required this.searchController,
-    required this.searchFocus,
-    required this.onSearchChanged,
+    required this.lockedUnlocked,
+    required this.onSelect,
+    required this.onOpenLocked,
     required this.onChooseRoot,
     required this.onSettings,
   });
 
+  final _GallerySection section;
+  final bool darkMode;
   final String? root;
-  final TextEditingController searchController;
-  final FocusNode searchFocus;
-  final VoidCallback onSearchChanged;
+  final bool lockedUnlocked;
+  final ValueChanged<_GallerySection> onSelect;
+  final VoidCallback onOpenLocked;
   final VoidCallback onChooseRoot;
   final VoidCallback onSettings;
 
   @override
-  Widget build(BuildContext context) => Container(
-    height: 68,
-    decoration: const BoxDecoration(
-      color: _paper,
-      border: Border(bottom: BorderSide(color: _line)),
-    ),
-    padding: const EdgeInsets.symmetric(horizontal: 24),
-    child: Row(
-      children: [
-        Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Gallery',
-              style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                fontSize: 20,
-                fontWeight: FontWeight.w600,
-                letterSpacing: -.5,
-              ),
-            ),
-            if (root != null)
-              Text(
-                p.basename(root!),
-                style: const TextStyle(fontSize: 12, color: _muted),
-                overflow: TextOverflow.ellipsis,
-              ),
-          ],
-        ),
-        const Spacer(),
-        SizedBox(
-          width: 220,
-          child: TextField(
-            controller: searchController,
-            focusNode: searchFocus,
-            onChanged: (_) => onSearchChanged(),
-            decoration: InputDecoration(
-              hintText: 'Search',
-              hintStyle: const TextStyle(fontSize: 13, color: _muted),
-              prefixIcon: const Icon(Icons.search_rounded, size: 20),
-              suffixIcon: searchController.text.isEmpty
-                  ? null
-                  : IconButton(
-                      onPressed: () {
-                        searchController.clear();
-                        onSearchChanged();
-                      },
-                      icon: const Icon(Icons.close, size: 17),
+  Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 1120;
+    final width = compact ? 68.0 : 204.0;
+    final entries = [
+      (section: _GallerySection.photos, label: 'Photos', icon: Icons.photo_outlined),
+      (
+        section: _GallerySection.favorites,
+        label: 'Favorites',
+        icon: Icons.favorite_border_rounded,
+      ),
+      (section: _GallerySection.videos, label: 'Videos', icon: Icons.movie_outlined),
+      (
+        section: _GallerySection.generated,
+        label: 'Generated',
+        icon: Icons.auto_awesome_outlined,
+      ),
+      (
+        section: _GallerySection.folders,
+        label: 'Folders',
+        icon: Icons.folder_open_outlined,
+      ),
+    ];
+    final canvas = darkMode ? const Color(0xFF111315) : const Color(0xFFF8F9FA);
+    final secondary = darkMode
+        ? const Color(0xFF9AA0A6)
+        : const Color(0xFF6D7278);
+    return Container(
+      width: width,
+      color: canvas,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: EdgeInsets.fromLTRB(compact ? 9 : 18, 19, 12, 21),
+            child: Tooltip(
+              message: compact ? 'Gallery' : '',
+              child: Row(
+                mainAxisAlignment: compact
+                    ? MainAxisAlignment.center
+                    : MainAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: darkMode
+                          ? const Color(0xFF23272D)
+                          : const Color(0xFFEAF0F8),
+                      borderRadius: BorderRadius.circular(11),
                     ),
-              filled: false,
-              border: InputBorder.none,
-              contentPadding: const EdgeInsets.symmetric(vertical: 13),
+                    child: const FlutterLogo(size: 24),
+                  ),
+                  if (!compact) ...[
+                    const SizedBox(width: 11),
+                    Text(
+                      'Gallery',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -.2,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
-        ),
-        const SizedBox(width: 16),
-        IconButton(
-          tooltip: root == null ? 'Choose folder' : 'Change folder',
-          onPressed: onChooseRoot,
-          icon: const Icon(Icons.folder_outlined),
-        ),
-        IconButton(
-          tooltip: 'Settings',
-          onPressed: onSettings,
-          icon: const Icon(Icons.settings_outlined),
-        ),
-      ],
-    ),
-  );
+          for (final entry in entries)
+            Padding(
+              padding: EdgeInsets.fromLTRB(compact ? 9 : 12, 3, 10, 3),
+              child: Tooltip(
+                message: compact ? entry.label : '',
+                child: Material(
+                  color: section == entry.section
+                      ? (darkMode
+                            ? const Color(0xFF23272D)
+                            : const Color(0xFFE8EEF6))
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(22),
+                  child: InkWell(
+                    onTap: () => onSelect(entry.section),
+                    borderRadius: BorderRadius.circular(22),
+                    child: SizedBox(
+                      height: 46,
+                      child: Row(
+                        mainAxisAlignment: compact
+                            ? MainAxisAlignment.center
+                            : MainAxisAlignment.start,
+                        children: [
+                          SizedBox(
+                            width: compact ? width - 18 : 46,
+                            child: Icon(
+                              entry.icon,
+                              size: 20,
+                              color: section == entry.section
+                                  ? (darkMode
+                                        ? const Color(0xFFA8C7FA)
+                                        : const Color(0xFF365D85))
+                                  : secondary,
+                            ),
+                          ),
+                          if (!compact)
+                            Expanded(
+                              child: Text(
+                                entry.label,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: section == entry.section
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          const Spacer(),
+          Padding(
+            padding: EdgeInsets.fromLTRB(compact ? 9 : 12, 3, 10, 3),
+            child: Tooltip(
+              message: root ?? 'Choose library folder',
+              child: Material(
+                color: Colors.transparent,
+                borderRadius: BorderRadius.circular(18),
+                child: InkWell(
+                  onTap: onChooseRoot,
+                  borderRadius: BorderRadius.circular(18),
+                  child: SizedBox(
+                    height: 46,
+                    child: Row(
+                      mainAxisAlignment: compact
+                          ? MainAxisAlignment.center
+                          : MainAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: compact ? width - 18 : 46,
+                          child: Icon(
+                            Icons.folder_special_outlined,
+                            size: 20,
+                            color: secondary,
+                          ),
+                        ),
+                        if (!compact)
+                          Expanded(
+                            child: Text(
+                              root == null ? 'Library folder' : p.basename(root!),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12, color: secondary),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(compact ? 9 : 12, 3, 10, 3),
+            child: Tooltip(
+              message: compact ? 'Locked' : '',
+              child: Material(
+                color: section == _GallerySection.locked
+                    ? (darkMode
+                          ? const Color(0xFF23272D)
+                          : const Color(0xFFE8EEF6))
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(22),
+                child: InkWell(
+                  onTap: onOpenLocked,
+                  borderRadius: BorderRadius.circular(22),
+                  child: SizedBox(
+                    height: 46,
+                    child: Row(
+                      mainAxisAlignment: compact
+                          ? MainAxisAlignment.center
+                          : MainAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: compact ? width - 18 : 46,
+                          child: Icon(
+                            lockedUnlocked
+                                ? Icons.lock_open_rounded
+                                : Icons.lock_outline_rounded,
+                            size: 20,
+                            color: section == _GallerySection.locked
+                                ? (darkMode
+                                      ? const Color(0xFFA8C7FA)
+                                      : const Color(0xFF365D85))
+                                : secondary,
+                          ),
+                        ),
+                        if (!compact)
+                          Text(
+                            'Locked',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: section == _GallerySection.locked
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(compact ? 9 : 12, 3, 10, 16),
+            child: Tooltip(
+              message: 'Settings',
+              child: Material(
+                color: Colors.transparent,
+                borderRadius: BorderRadius.circular(18),
+                child: InkWell(
+                  onTap: onSettings,
+                  borderRadius: BorderRadius.circular(18),
+                  child: SizedBox(
+                    height: 46,
+                    child: Row(
+                      mainAxisAlignment: compact
+                          ? MainAxisAlignment.center
+                          : MainAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: compact ? width - 18 : 46,
+                          child: Icon(
+                            Icons.settings_outlined,
+                            size: 20,
+                            color: secondary,
+                          ),
+                        ),
+                        if (!compact)
+                          Text(
+                            'Settings',
+                            style: TextStyle(fontSize: 13, color: secondary),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TopBar extends StatelessWidget {
+  const _TopBar({
+    required this.searchController,
+    required this.searchFocus,
+    required this.onSearchChanged,
+    required this.darkMode,
+    required this.onToggleTheme,
+    required this.onAddMedia,
+    required this.onOpenChat,
+    required this.lockedMode,
+    required this.onLockFolder,
+    required this.analysisRunning,
+    required this.analyzingName,
+    required this.failedAnalyses,
+    required this.analysisError,
+    required this.onRetryAnalysis,
+    required this.selectedCount,
+    required this.onSelectAll,
+    required this.onClearSelection,
+    required this.onFavoriteSelected,
+    required this.onSendSelected,
+    required this.onTrashSelected,
+    required this.onMoveToLocked,
+    required this.onRestoreSelected,
+  });
+
+  final TextEditingController searchController;
+  final FocusNode searchFocus;
+  final VoidCallback onSearchChanged;
+  final bool darkMode;
+  final VoidCallback onToggleTheme;
+  final VoidCallback onAddMedia;
+  final VoidCallback onOpenChat;
+  final bool lockedMode;
+  final VoidCallback onLockFolder;
+  final bool analysisRunning;
+  final String? analyzingName;
+  final int failedAnalyses;
+  final String? analysisError;
+  final VoidCallback onRetryAnalysis;
+  final int selectedCount;
+  final VoidCallback onSelectAll;
+  final VoidCallback onClearSelection;
+  final VoidCallback onFavoriteSelected;
+  final VoidCallback onSendSelected;
+  final VoidCallback onTrashSelected;
+  final VoidCallback onMoveToLocked;
+  final VoidCallback onRestoreSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final surface = darkMode ? const Color(0xFF191C20) : Colors.white;
+    final outline = darkMode ? const Color(0xFF2C3036) : const Color(0xFFE7E9ED);
+    return Container(
+      height: 72,
+      decoration: BoxDecoration(
+        color: surface,
+        border: Border(bottom: BorderSide(color: outline)),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      child: Row(
+        children: [
+          if (selectedCount > 0) ...[
+            IconButton(
+              tooltip: 'Clear selection',
+              onPressed: onClearSelection,
+              icon: const Icon(Icons.close_rounded),
+            ),
+            Text(
+              '$selectedCount selected',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 18),
+            TextButton(
+              onPressed: onSelectAll,
+              child: const Text('Select all / Clear'),
+            ),
+            if (lockedMode)
+              TextButton.icon(
+                onPressed: onRestoreSelected,
+                icon: const Icon(Icons.drive_file_move_outline, size: 18),
+                label: const Text('Restore to Library'),
+              )
+            else ...[
+              TextButton.icon(
+                onPressed: onFavoriteSelected,
+                icon: const Icon(Icons.star_outline_rounded, size: 18),
+                label: const Text('Favorite'),
+              ),
+              TextButton.icon(
+                onPressed: onSendSelected,
+                icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                label: const Text('Send to Gemini Chat'),
+              ),
+              TextButton.icon(
+                onPressed: onMoveToLocked,
+                icon: const Icon(Icons.lock_outline_rounded, size: 18),
+                label: const Text('Move to Locked'),
+              ),
+            ],
+            TextButton.icon(
+              onPressed: onTrashSelected,
+              style: TextButton.styleFrom(
+                foregroundColor: theme.colorScheme.error,
+              ),
+              icon: const Icon(Icons.delete_outline_rounded, size: 18),
+              label: const Text('Move to Trash'),
+            ),
+          ] else if (lockedMode) ...[
+            const Icon(Icons.lock_outline_rounded, size: 20),
+            const SizedBox(width: 10),
+            Text(
+              'Locked Folder',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const Spacer(),
+            IconButton(
+              tooltip: 'Lock now',
+              onPressed: onLockFolder,
+              icon: const Icon(Icons.lock_rounded),
+            ),
+          ] else ...[
+            Expanded(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 620),
+                  child: SizedBox(
+                    height: 44,
+                    child: TextField(
+                      controller: searchController,
+                      focusNode: searchFocus,
+                      onChanged: (_) => onSearchChanged(),
+                      decoration: InputDecoration(
+                        hintText:
+                            'Search library...',
+                        hintStyle: TextStyle(
+                          fontSize: 13,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                        suffixIcon: searchController.text.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'Clear search',
+                                onPressed: () {
+                                  searchController.clear();
+                                  onSearchChanged();
+                                },
+                                icon: const Icon(Icons.close, size: 17),
+                              ),
+                        filled: true,
+                        fillColor: darkMode
+                            ? const Color(0xFF23272D)
+                            : const Color(0xFFF1F3F4),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: BorderSide.none,
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: BorderSide.none,
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.primary.withValues(
+                              alpha: .45,
+                            ),
+                          ),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          vertical: 10,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Tooltip(
+              message: analysisRunning
+                  ? 'Analyzing ${analyzingName ?? 'your media'}'
+                  : failedAnalyses > 0
+                  ? '$failedAnalyses media analysis failure(s): ${analysisError ?? 'click to retry'}'
+                  : 'Background analysis is ready',
+              child: InkWell(
+                onTap: failedAnalyses > 0 && !analysisRunning
+                    ? onRetryAnalysis
+                    : null,
+                borderRadius: BorderRadius.circular(18),
+                child: Container(
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: darkMode
+                        ? const Color(0xFF23272D)
+                        : const Color(0xFFF1F3F4),
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (analysisRunning)
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        Icon(
+                          failedAnalyses > 0
+                              ? Icons.error_outline_rounded
+                              : Icons.cloud_done_outlined,
+                          size: 17,
+                          color: failedAnalyses > 0
+                              ? theme.colorScheme.error
+                              : theme.colorScheme.onSurfaceVariant,
+                        ),
+                      const SizedBox(width: 7),
+                      Text(
+                        analysisRunning
+                            ? 'Analyzing'
+                            : failedAnalyses > 0
+                            ? '$failedAnalyses failed'
+                            : 'Synced',
+                        style: theme.textTheme.labelMedium,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            FilledButton.tonalIcon(
+              onPressed: onAddMedia,
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('Add'),
+            ),
+            IconButton(
+              tooltip: darkMode ? 'Switch to light mode' : 'Switch to dark mode',
+              onPressed: onToggleTheme,
+              icon: Icon(
+                darkMode ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+              ),
+            ),
+            Tooltip(
+              message: 'Open Gemini Assistant',
+              child: TextButton.icon(
+                onPressed: onOpenChat,
+                style: TextButton.styleFrom(
+                  foregroundColor: darkMode
+                      ? const Color(0xFFA8C7FA)
+                      : const Color(0xFF42658A),
+                ),
+                icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                label: const Text('Gemini'),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 class _MediaPickerDialog extends StatefulWidget {
@@ -1122,75 +2226,55 @@ class _MediaPickerDialogState extends State<_MediaPickerDialog> {
                         _selected.add(asset.path);
                       }
                     }),
-                    child: Stack(
-                      fit: StackFit.expand,
+                    child: Column(
                       children: [
-                        _TileMedia(asset: asset),
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: DecoratedBox(
-                            decoration: const BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [Colors.transparent, Color(0xD9000000)],
-                              ),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(9, 24, 9, 9),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    asset.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '${asset.kind == MediaKind.video ? 'Video' : 'Photo'} · ${_formatBytes(asset.size)}',
-                                    style: const TextStyle(
+                        Expanded(
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              _TileMedia(asset: asset),
+                              Positioned(
+                                top: 8,
+                                right: 8,
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 120),
+                                  width: 23,
+                                  height: 23,
+                                  decoration: BoxDecoration(
+                                    color: selected
+                                        ? _green
+                                        : const Color(0x99000000),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
                                       color: Colors.white70,
-                                      fontSize: 9,
+                                      width: 1,
                                     ),
                                   ),
-                                ],
+                                  child: selected
+                                      ? const Icon(
+                                          Icons.check,
+                                          color: Colors.white,
+                                          size: 15,
+                                        )
+                                      : null,
+                                ),
                               ),
-                            ),
+                            ],
                           ),
                         ),
-                        Positioned(
-                          top: 8,
-                          right: 8,
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 120),
-                            width: 23,
-                            height: 23,
-                            decoration: BoxDecoration(
-                              color: selected
-                                  ? _green
-                                  : const Color(0x99000000),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: Colors.white70,
-                                width: 1,
-                              ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          child: Text(
+                            asset.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
                             ),
-                            child: selected
-                                ? const Icon(
-                                    Icons.check,
-                                    color: Colors.white,
-                                    size: 15,
-                                  )
-                                : null,
                           ),
                         ),
                       ],
@@ -1232,17 +2316,23 @@ class _Welcome extends StatelessWidget {
                 ?.copyWith(fontWeight: FontWeight.w600, letterSpacing: -.5),
           ),
           const SizedBox(height: 11),
-          const Text(
+          Text(
             'Choose one folder on this device to build your personal photo and video library.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: _muted, fontSize: 15, height: 1.55),
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontSize: 15,
+              height: 1.55,
+            ),
           ),
           const SizedBox(height: 27),
           TextButton.icon(
             onPressed: onChooseFolder,
             icon: const Icon(Icons.folder_open_outlined),
             label: const Text('Choose media folder'),
-            style: TextButton.styleFrom(foregroundColor: _green),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.primary,
+            ),
           ),
           const SizedBox(height: 13),
           TextButton(
@@ -1274,14 +2364,17 @@ class _EmptyLibrary extends StatelessWidget {
         Icon(
           searching ? Icons.search_off_rounded : Icons.photo_outlined,
           size: 48,
-          color: const Color(0xFFADB2AA),
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
         ),
         const SizedBox(height: 16),
         Text(
           searching
               ? 'No media matches your search.'
               : 'No media in this folder yet.',
-          style: const TextStyle(fontSize: 17, color: _muted),
+          style: TextStyle(
+            fontSize: 17,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         ),
         if (!searching) ...[
           const SizedBox(height: 13),
@@ -1298,53 +2391,648 @@ class _EmptyLibrary extends StatelessWidget {
   );
 }
 
-class _MediaGrid extends StatelessWidget {
+class _LockedGate extends StatefulWidget {
+  const _LockedGate({
+    required this.needsSetup,
+    required this.onSubmit,
+    required this.onResetPin,
+  });
+
+  final bool needsSetup;
+  final Future<bool> Function(String pin, {required bool createPin}) onSubmit;
+  final Future<bool> Function() onResetPin;
+
+  @override
+  State<_LockedGate> createState() => _LockedGateState();
+}
+
+class _LockedGateState extends State<_LockedGate> {
+  final _pinController = TextEditingController();
+  final _confirmationController = TextEditingController();
+  bool _resetting = false;
+  bool _submitting = false;
+  String? _error;
+
+  bool get _settingUp => widget.needsSetup || _resetting;
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    _confirmationController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final pin = _pinController.text;
+    if (!RegExp(r'^\d{4,6}$').hasMatch(pin)) {
+      setState(() => _error = 'Enter a PIN with 4 to 6 digits.');
+      return;
+    }
+    if (_settingUp && pin != _confirmationController.text) {
+      setState(() => _error = 'The PINs do not match.');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final accepted = await widget.onSubmit(pin, createPin: _settingUp);
+    if (!mounted) return;
+    setState(() {
+      _submitting = false;
+      if (!accepted) {
+        _error = _settingUp ? 'Could not set this PIN.' : 'Incorrect PIN.';
+      }
+    });
+  }
+
+  Future<void> _resetPin() async {
+    if (!await widget.onResetPin() || !mounted) return;
+    setState(() {
+      _resetting = true;
+      _error = null;
+      _pinController.clear();
+      _confirmationController.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 390),
+        child: Card(
+          margin: const EdgeInsets.all(24),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(28, 30, 28, 25),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const FlutterLogo(size: 42),
+                const SizedBox(height: 17),
+                Text(
+                  _settingUp ? 'Set up Locked Folder' : 'Unlock Locked Folder',
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _settingUp
+                      ? 'Choose a 4–6 digit PIN to protect access.'
+                      : 'Enter your PIN to view private media.',
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 22),
+                TextField(
+                  controller: _pinController,
+                  autofocus: true,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  maxLength: 6,
+                  decoration: InputDecoration(
+                    labelText: _settingUp ? 'New PIN' : 'PIN',
+                    counterText: '',
+                    prefixIcon: const Icon(Icons.lock_outline_rounded),
+                  ),
+                  onSubmitted: (_) {
+                    if (!_settingUp) _submit();
+                  },
+                ),
+                if (_settingUp)
+                  TextField(
+                    controller: _confirmationController,
+                    obscureText: true,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    maxLength: 6,
+                    decoration: const InputDecoration(
+                      labelText: 'Confirm PIN',
+                      counterText: '',
+                      prefixIcon: Icon(Icons.lock_reset_rounded),
+                    ),
+                    onSubmitted: (_) => _submit(),
+                  ),
+                if (_error != null) ...[
+                  const SizedBox(height: 9),
+                  Text(
+                    _error!,
+                    style: TextStyle(color: theme.colorScheme.error),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: _submitting ? null : _submit,
+                    child: _submitting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Text(_settingUp ? 'Create PIN' : 'Unlock'),
+                  ),
+                ),
+                if (!_settingUp)
+                  TextButton(
+                    onPressed: _resetPin,
+                    child: const Text('Reset PIN'),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LockedEmpty extends StatelessWidget {
+  const _LockedEmpty({required this.onLock});
+
+  final VoidCallback onLock;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          Icons.lock_outline_rounded,
+          size: 42,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(height: 14),
+        Text(
+          'No items in Locked Folder.',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const SizedBox(height: 12),
+        TextButton.icon(
+          onPressed: onLock,
+          icon: const Icon(Icons.lock_rounded),
+          label: const Text('Lock now'),
+        ),
+      ],
+    ),
+  );
+}
+
+class _FolderCollections extends StatelessWidget {
+  const _FolderCollections({
+    required this.folders,
+    required this.onOpenFolder,
+  });
+
+  final Map<String, List<MediaAsset>> folders;
+  final ValueChanged<String> onOpenFolder;
+
+  @override
+  Widget build(BuildContext context) {
+    if (folders.isEmpty) {
+      return const Center(child: Text('No folders contain media.'));
+    }
+    return GridView.builder(
+      padding: const EdgeInsets.all(24),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 250,
+        childAspectRatio: 1.25,
+        crossAxisSpacing: 18,
+        mainAxisSpacing: 18,
+      ),
+      itemCount: folders.length,
+      itemBuilder: (context, index) {
+        final entry = folders.entries.elementAt(index);
+        final firstAsset = entry.value.first;
+        return Material(
+          color: Theme.of(context).colorScheme.surface,
+          borderRadius: BorderRadius.circular(14),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onOpenFolder(entry.key),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: _TileMedia(asset: firstAsset)),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(13, 10, 13, 11),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.folder_outlined, size: 19),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          entry.key,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w500),
+                        ),
+                      ),
+                      Text(
+                        '${entry.value.length}',
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _MediaGrid extends StatefulWidget {
   const _MediaGrid({
     required this.assets,
     required this.favorites,
+    required this.selectedPaths,
     required this.onOpen,
     required this.onToggleFavorite,
+    required this.onToggleSelection,
+    this.lockedMode = false,
   });
 
   final List<MediaAsset> assets;
   final Set<String> favorites;
+  final Set<String> selectedPaths;
   final ValueChanged<MediaAsset> onOpen;
   final ValueChanged<MediaAsset> onToggleFavorite;
+  final ValueChanged<MediaAsset> onToggleSelection;
+  final bool lockedMode;
 
   @override
-  Widget build(BuildContext context) => GridView.builder(
-    padding: const EdgeInsets.all(7),
-    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-      maxCrossAxisExtent: 280,
-      mainAxisExtent: 210,
-      mainAxisSpacing: 4,
-      crossAxisSpacing: 4,
-    ),
-    itemCount: assets.length,
-    itemBuilder: (context, index) {
-      final asset = assets[index];
-      return _MediaTile(
-        asset: asset,
-        favorite: favorites.contains(asset.path),
-        onOpen: () => onOpen(asset),
-        onFavorite: () => onToggleFavorite(asset),
-      );
+  State<_MediaGrid> createState() => _MediaGridState();
+}
+
+class _MediaGridState extends State<_MediaGrid> {
+  final _scrollController = ScrollController();
+  final _aspectRatios = <String, double>{};
+  final _dateOffsets = <({double offset, String label})>[];
+  Timer? _dateIndicatorTimer;
+  String? _activeDate;
+  bool _showDateIndicator = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_handleScroll);
+  }
+
+  void _handleScroll() {
+    if (!_scrollController.hasClients || _dateOffsets.isEmpty) return;
+    final offset = _scrollController.offset + 48;
+    var label = _dateOffsets.first.label;
+    for (final section in _dateOffsets) {
+      if (section.offset > offset) break;
+      label = section.label;
+    }
+    _dateIndicatorTimer?.cancel();
+    if (!_showDateIndicator || _activeDate != label) {
+      setState(() {
+        _showDateIndicator = true;
+        _activeDate = label;
+      });
+    }
+    _dateIndicatorTimer = Timer(const Duration(milliseconds: 600), () {
+      if (mounted) setState(() => _showDateIndicator = false);
+    });
+  }
+
+  void _updateAspectRatio(MediaAsset asset, double ratio) {
+    if (!mounted || !ratio.isFinite || ratio <= 0) return;
+    if ((_aspectRatios[asset.path] ?? 0) == ratio) return;
+    setState(() => _aspectRatios[asset.path] = ratio);
+  }
+
+  @override
+  void dispose() {
+    _dateIndicatorTimer?.cancel();
+    _scrollController.removeListener(_handleScroll);
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+        final width = constraints.maxWidth - 20;
+        final groups = <DateTime, List<MediaAsset>>{};
+        for (final asset in widget.assets) {
+          final day = DateUtils.dateOnly(asset.modifiedAt);
+          groups.putIfAbsent(day, () => []).add(asset);
+        }
+        final slivers = <Widget>[];
+        _dateOffsets.clear();
+        var estimatedOffset = 0.0;
+        for (final entry in groups.entries) {
+          final label = _galleryDayLabel(entry.key);
+          _dateOffsets.add((
+            offset: estimatedOffset,
+            label: _galleryIndicatorLabel(entry.key),
+          ));
+          estimatedOffset += 48;
+          slivers.add(
+            SliverPersistentHeader(
+              pinned: true,
+              delegate: _DateHeaderDelegate(label),
+            ),
+          );
+          final rows = _justifiedRows(
+            entry.value,
+            width,
+            _justifiedRowHeight,
+            _aspectRatios,
+          );
+          for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+            final row = rows[rowIndex];
+            final aspectSum = row.fold<double>(
+              0,
+              (total, asset) =>
+                  total +
+                  (_aspectRatios[asset.path] ?? _fallbackAspect(asset)),
+            );
+            final gaps = 5 * (row.length - 1);
+            final shortLastRow =
+                rowIndex == rows.length - 1 &&
+                aspectSum < width / _justifiedRowHeight;
+            estimatedOffset += (shortLastRow
+                    ? _justifiedRowHeight
+                    : (width - gaps) / aspectSum) +
+                10;
+          }
+          slivers.add(
+            SliverList(
+              delegate: SliverChildBuilderDelegate((context, rowIndex) {
+                final row = rows[rowIndex];
+                final aspectSum = row.fold<double>(
+                  0,
+                  (total, asset) =>
+                      total + (_aspectRatios[asset.path] ?? _fallbackAspect(asset)),
+                );
+                final shortLastRow =
+                    rowIndex == rows.length - 1 &&
+                    aspectSum < width / _justifiedRowHeight;
+                return _buildRow(
+                  row,
+                  width,
+                  shortLastRow: shortLastRow,
+                );
+              }, childCount: rows.length),
+            ),
+          );
+          slivers.add(
+            const SliverToBoxAdapter(child: SizedBox(height: 5)),
+          );
+        }
+        return Stack(
+          children: [
+            Scrollbar(
+              controller: _scrollController,
+              thumbVisibility: true,
+              child: CustomScrollView(
+                controller: _scrollController,
+                slivers: [
+                  for (final sliver in slivers)
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      sliver: sliver,
+                    ),
+                  const SliverToBoxAdapter(child: SizedBox(height: 20)),
+                ],
+              ),
+            ),
+            Positioned(
+              top: 16,
+              right: 18,
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: _showDateIndicator ? 1 : 0,
+                  duration: const Duration(milliseconds: 150),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.surface.withValues(alpha: .88),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.outlineVariant.withValues(alpha: .7),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.calendar_today_outlined, size: 14),
+                        const SizedBox(width: 7),
+                        Text(
+                          _activeDate ?? '',
+                          style: Theme.of(context).textTheme.labelMedium,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
     },
   );
+
+  Widget _buildRow(
+    List<MediaAsset> row,
+    double width, {
+    required bool shortLastRow,
+  }) {
+    final aspects = row
+        .map((asset) => _aspectRatios[asset.path] ?? _fallbackAspect(asset))
+        .toList(growable: false);
+    final gaps = 5 * (row.length - 1);
+    final aspectSum = aspects.fold<double>(
+      0,
+      (total, aspect) => total + aspect,
+    );
+    final rowHeight = shortLastRow
+        ? _justifiedRowHeight
+        : (width - gaps) / aspectSum;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 5),
+      child: SizedBox(
+        height: rowHeight,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var index = 0; index < row.length; index++) ...[
+              if (index > 0) const SizedBox(width: 5),
+              if (shortLastRow)
+                SizedBox(
+                  width: aspects[index] * rowHeight,
+                  child: _buildTile(row[index]),
+                )
+              else
+                Expanded(
+                  flex: (aspects[index] * 100).round(),
+                  child: _buildTile(row[index]),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTile(MediaAsset asset) => _MediaTile(
+    asset: asset,
+    favorite: !widget.lockedMode && widget.favorites.contains(asset.path),
+    allowFavorite: !widget.lockedMode,
+    selected: widget.selectedPaths.contains(asset.path),
+    onOpen: () => widget.onOpen(asset),
+    onFavorite: () => widget.onToggleFavorite(asset),
+    onSelect: () => widget.onToggleSelection(asset),
+    onAspectRatio: (ratio) => _updateAspectRatio(asset, ratio),
+  );
+}
+
+class _DateHeaderDelegate extends SliverPersistentHeaderDelegate {
+  const _DateHeaderDelegate(this.label);
+
+  final String label;
+
+  @override
+  double get minExtent => 48;
+
+  @override
+  double get maxExtent => 48;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) => Container(
+    color: Theme.of(context).scaffoldBackgroundColor,
+    alignment: Alignment.bottomLeft,
+    padding: const EdgeInsets.only(bottom: 11),
+    child: Text(
+      label,
+      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+        fontWeight: FontWeight.w600,
+        letterSpacing: -.2,
+      ),
+    ),
+  );
+
+  @override
+  bool shouldRebuild(covariant _DateHeaderDelegate oldDelegate) =>
+      label != oldDelegate.label;
+}
+
+List<List<MediaAsset>> _justifiedRows(
+  List<MediaAsset> assets,
+  double width,
+  double targetHeight,
+  Map<String, double> aspectRatios,
+) {
+  final rows = <List<MediaAsset>>[];
+  var current = <MediaAsset>[];
+  var aspectSum = 0.0;
+  for (final asset in assets) {
+    current.add(asset);
+    aspectSum += aspectRatios[asset.path] ?? _fallbackAspect(asset);
+    if (aspectSum >= width / targetHeight) {
+      rows.add(current);
+      current = [];
+      aspectSum = 0;
+    }
+  }
+  if (current.isNotEmpty) rows.add(current);
+  return rows;
+}
+
+double _fallbackAspect(MediaAsset asset) =>
+    asset.kind == MediaKind.video ? 16 / 9 : 4 / 3;
+
+String _galleryDayLabel(DateTime day) {
+  final today = DateUtils.dateOnly(DateTime.now());
+  if (day == today) return 'Today';
+  if (day == today.subtract(const Duration(days: 1))) return 'Yesterday';
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  return '${months[day.month - 1]} ${day.day}, ${day.year}';
+}
+
+String _galleryIndicatorLabel(DateTime day) {
+  final today = DateUtils.dateOnly(DateTime.now());
+  if (day == today) return 'Today';
+  if (day == today.subtract(const Duration(days: 1))) return 'Yesterday';
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  return day.year == today.year
+      ? '${months[day.month - 1]} ${day.day}'
+      : '${months[day.month - 1]} ${day.year}';
 }
 
 class _MediaTile extends StatefulWidget {
   const _MediaTile({
     required this.asset,
     required this.favorite,
+    required this.allowFavorite,
+    required this.selected,
     required this.onOpen,
     required this.onFavorite,
+    required this.onSelect,
+    required this.onAspectRatio,
   });
 
   final MediaAsset asset;
   final bool favorite;
+  final bool allowFavorite;
+  final bool selected;
   final VoidCallback onOpen;
   final VoidCallback onFavorite;
+  final VoidCallback onSelect;
+  final ValueChanged<double> onAspectRatio;
 
   @override
   State<_MediaTile> createState() => _MediaTileState();
@@ -1352,6 +3040,65 @@ class _MediaTile extends StatefulWidget {
 
 class _MediaTileState extends State<_MediaTile> {
   var _hovered = false;
+  ImageStream? _aspectStream;
+  ImageStreamListener? _aspectListener;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAspectRatio();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MediaTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.asset.path != widget.asset.path) _loadAspectRatio();
+  }
+
+  void _loadAspectRatio() {
+    final oldStream = _aspectStream;
+    final oldListener = _aspectListener;
+    if (oldStream != null && oldListener != null) {
+      oldStream.removeListener(oldListener);
+    }
+    if (widget.asset.kind == MediaKind.video) return;
+    final stream = FileImage(File(widget.asset.path)).resolve(
+      const ImageConfiguration(),
+    );
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (imageInfo, _) {
+        final ratio = imageInfo.image.width / imageInfo.image.height;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onAspectRatio(ratio);
+        });
+        stream.removeListener(listener);
+        if (identical(_aspectStream, stream)) {
+          _aspectStream = null;
+          _aspectListener = null;
+        }
+        imageInfo.dispose();
+      },
+      onError: (Object error, StackTrace? stackTrace) {
+        stream.removeListener(listener);
+        if (identical(_aspectStream, stream)) {
+          _aspectStream = null;
+          _aspectListener = null;
+        }
+      },
+    );
+    _aspectStream = stream;
+    _aspectListener = listener;
+    stream.addListener(listener);
+  }
+
+  @override
+  void dispose() {
+    final stream = _aspectStream;
+    final listener = _aspectListener;
+    if (stream != null && listener != null) stream.removeListener(listener);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => MouseRegion(
@@ -1359,86 +3106,80 @@ class _MediaTileState extends State<_MediaTile> {
     onExit: (_) => setState(() => _hovered = false),
     child: GestureDetector(
       onTap: widget.onOpen,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          _TileMedia(asset: widget.asset),
-          Positioned(
-            top: 10,
-            right: 10,
-            child: AnimatedOpacity(
-              opacity: _hovered || widget.favorite ? 1 : 0,
-              duration: const Duration(milliseconds: 130),
-              child: IconButton(
-                onPressed: widget.onFavorite,
-                tooltip: widget.favorite ? 'Remove favorite' : 'Add favorite',
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.black38,
-                  foregroundColor: widget.favorite
-                      ? const Color(0xFFFFD1C9)
-                      : Colors.white,
-                ),
-                icon: Icon(
-                  widget.favorite
-                      ? Icons.favorite_rounded
-                      : Icons.favorite_border_rounded,
-                  size: 20,
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: IgnorePointer(
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(14, 33, 14, 12),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Colors.transparent, Color(0xC9000000)],
+      child: AnimatedScale(
+        scale: _hovered ? 1.02 : 1,
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOut,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _TileMedia(asset: widget.asset),
+              if (widget.selected) const ColoredBox(color: Color(0x223D6EAA)),
+              Positioned(
+                top: 5,
+                left: 5,
+                child: AnimatedOpacity(
+                  opacity: _hovered || widget.selected ? 1 : 0,
+                  duration: const Duration(milliseconds: 130),
+                  child: IconButton(
+                    onPressed: widget.onSelect,
+                    tooltip: widget.selected ? 'Deselect item' : 'Select item',
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(32, 32),
+                      fixedSize: const Size(32, 32),
+                      padding: EdgeInsets.zero,
+                      backgroundColor: widget.selected
+                          ? const Color(0xFFA8C7FA)
+                          : const Color(0x99000000),
+                      foregroundColor: widget.selected
+                          ? const Color(0xFF17202A)
+                          : Colors.white,
+                    ),
+                    icon: Icon(
+                      widget.selected
+                          ? Icons.check_rounded
+                          : Icons.radio_button_unchecked_rounded,
+                      size: widget.selected ? 20 : 16,
+                    ),
                   ),
                 ),
-                child: Row(
-                  children: [
-                    if (widget.asset.kind == MediaKind.video)
-                      const Padding(
-                        padding: EdgeInsets.only(right: 7),
-                        child: Icon(
-                          Icons.play_arrow_rounded,
-                          color: Colors.white,
-                          size: 17,
-                        ),
+              ),
+              if (widget.allowFavorite)
+                Positioned(
+                  top: 5,
+                  right: 5,
+                  child: AnimatedOpacity(
+                    opacity: _hovered || widget.favorite ? 1 : 0,
+                    duration: const Duration(milliseconds: 130),
+                    child: IconButton(
+                      onPressed: widget.onFavorite,
+                      tooltip: widget.favorite
+                          ? 'Remove favorite'
+                          : 'Add favorite',
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(32, 32),
+                        fixedSize: const Size(32, 32),
+                        padding: EdgeInsets.zero,
+                        backgroundColor: const Color(0x99000000),
+                        foregroundColor: widget.favorite
+                            ? const Color(0xFFFFD1C9)
+                            : Colors.white,
                       ),
-                    Expanded(
-                      child: Text(
-                        widget.asset.name,
-                        overflow: TextOverflow.ellipsis,
-                        maxLines: 1,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
+                      icon: Icon(
+                        widget.favorite
+                            ? Icons.star_rounded
+                            : Icons.star_border_rounded,
+                        size: 19,
                       ),
                     ),
-                    if (widget.asset.kind == MediaKind.generated)
-                      const Padding(
-                        padding: EdgeInsets.only(left: 7),
-                        child: Icon(
-                          Icons.auto_awesome,
-                          color: Colors.white70,
-                          size: 14,
-                        ),
-                      ),
-                  ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     ),
   );
@@ -1454,9 +3195,26 @@ class _TileMedia extends StatefulWidget {
 }
 
 class _TileMediaState extends State<_TileMedia> {
-  late final Future<String?> _thumbnail = LocalLibrary().videoThumbnail(
-    widget.asset,
-  );
+  late final _library = LocalLibrary();
+  late Future<String?> _thumbnail;
+  late Future<Duration?> _duration;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadThumbnail();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TileMedia oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.asset.path != widget.asset.path) _loadThumbnail();
+  }
+
+  void _loadThumbnail() {
+    _thumbnail = _library.videoThumbnail(widget.asset);
+    _duration = _library.videoDuration(widget.asset);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1465,35 +3223,85 @@ class _TileMediaState extends State<_TileMedia> {
       return FutureBuilder<String?>(
         future: _thumbnail,
         builder: (context, snapshot) {
-          return Container(
-            color: const Color(0xFF282C29),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (snapshot.data != null)
-                  Image.file(
-                    File(snapshot.data!),
-                    fit: BoxFit.cover,
-                    cacheWidth: 640,
-                    errorBuilder: (_, _, _) => const SizedBox(),
-                  ),
-                if (snapshot.data == null)
-                  Center(
-                    child: Icon(
-                      Icons.movie_outlined,
-                      size: 44,
-                      color: Colors.white.withValues(alpha: .55),
+          return FutureBuilder<Duration?>(
+            future: _duration,
+            builder: (context, durationSnapshot) {
+              final duration = durationSnapshot.data;
+              final durationText = duration == null
+                  ? '--:--'
+                  : _formatThumbnailDuration(duration);
+              final durationTooltip = durationSnapshot.hasError
+                  ? 'Could not read video duration'
+                  : duration == null
+                  ? 'Video duration unavailable'
+                  : durationText;
+              return Container(
+                color: const Color(0xFF282C29),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (snapshot.data != null)
+                      Image.file(
+                        File(snapshot.data!),
+                        fit: BoxFit.cover,
+                        cacheWidth: 640,
+                        errorBuilder: (_, _, _) => const SizedBox(),
+                      ),
+                    if (snapshot.connectionState != ConnectionState.done &&
+                        snapshot.data == null)
+                      const _ShimmerTile(),
+                    if (snapshot.connectionState == ConnectionState.done &&
+                        snapshot.data == null)
+                      const Center(
+                        child: Icon(
+                          Icons.movie_outlined,
+                          size: 38,
+                          color: Color(0xFF9AA0A6),
+                        ),
+                      ),
+                    Positioned(
+                      right: 7,
+                      bottom: 7,
+                      child: Tooltip(
+                        message: durationTooltip,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xAA111315),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.play_arrow_rounded,
+                                color: Colors.white,
+                                size: 13,
+                              ),
+                              const SizedBox(width: 2),
+                              Text(
+                                durationText,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                const Center(
-                  child: Icon(
-                    Icons.play_circle_fill_rounded,
-                    size: 52,
-                    color: Colors.white,
-                  ),
+                  ],
                 ),
-              ],
-            ),
+              );
+            },
           );
         },
       );
@@ -1502,38 +3310,109 @@ class _TileMediaState extends State<_TileMedia> {
       File(asset.path),
       fit: BoxFit.cover,
       cacheWidth: 840,
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) =>
+          wasSynchronouslyLoaded || frame != null ? child : const _ShimmerTile(),
       errorBuilder: (_, _, _) => Container(
-        color: const Color(0xFFE7E8E3),
+        color: const Color(0xFF23272D),
         child: const Center(
-          child: Icon(Icons.broken_image_outlined, color: _muted, size: 35),
+          child: Icon(
+            Icons.broken_image_outlined,
+            color: Color(0xFF9AA0A6),
+            size: 35,
+          ),
         ),
       ),
     );
   }
 }
 
+class _ShimmerTile extends StatefulWidget {
+  const _ShimmerTile();
+
+  @override
+  State<_ShimmerTile> createState() => _ShimmerTileState();
+}
+
+class _ShimmerTileState extends State<_ShimmerTile>
+    with SingleTickerProviderStateMixin {
+  late final _animation = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1250),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _animation.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _animation,
+    builder: (context, _) {
+      final dark = Theme.of(context).brightness == Brightness.dark;
+      final shift = -1.6 + _animation.value * 3.2;
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment(shift, 0),
+            end: Alignment(shift + 1, 0),
+            colors: dark
+                ? const [
+                    Color(0xFF1E2227),
+                    Color(0xFF2A3037),
+                    Color(0xFF1E2227),
+                  ]
+                : const [
+                    Color(0xFFE8EAED),
+                    Color(0xFFF4F5F6),
+                    Color(0xFFE8EAED),
+                  ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
 class _MediaViewer extends StatefulWidget {
   const _MediaViewer({
     required this.asset,
+    required this.analysis,
+    required this.analysisListenable,
     required this.favorite,
+    required this.lockedMode,
+    required this.previousAsset,
+    required this.nextAsset,
+    required this.onNavigate,
     required this.onFavorite,
     required this.onRename,
     required this.onTrash,
+    required this.onMoveToLocked,
+    required this.onRestore,
     required this.onAskAi,
   });
 
   final MediaAsset asset;
+  final MediaAnalysis? analysis;
+  final ValueListenable<Map<String, MediaAnalysis>> analysisListenable;
   final bool favorite;
+  final bool lockedMode;
+  final MediaAsset? previousAsset;
+  final MediaAsset? nextAsset;
+  final ValueChanged<MediaAsset> onNavigate;
   final VoidCallback onFavorite;
   final VoidCallback onRename;
   final VoidCallback onTrash;
+  final VoidCallback onMoveToLocked;
+  final VoidCallback onRestore;
   final VoidCallback onAskAi;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
 }
 
-enum _ViewerAction { favorite, rename, trash }
+enum _ViewerAction { favorite, rename, trash, moveToLocked, restore }
 
 class _MediaViewerState extends State<_MediaViewer> {
   Player? _player;
@@ -1558,10 +3437,25 @@ class _MediaViewerState extends State<_MediaViewer> {
   bool _isPlaying = false;
   bool _hovered = false;
   bool _hoveringHeader = false;
+  bool _showInfo = false;
+  Size? _imageDimensions;
 
   bool get _isVideo => widget.asset.kind == MediaKind.video;
 
   bool get _showHeader => _hovered || _hoveringHeader;
+
+  String get _detailResolution {
+    final size = _isVideo
+        ? Size(
+            (_player?.state.width ?? 0).toDouble(),
+            (_player?.state.height ?? 0).toDouble(),
+          )
+        : _imageDimensions;
+    if (size == null || size.width == 0 || size.height == 0) {
+      return 'Not available';
+    }
+    return '${size.width.round()} × ${size.height.round()}';
+  }
 
   double? get _mediaAspectRatio {
     if (_isVideo) {
@@ -1610,6 +3504,10 @@ class _MediaViewerState extends State<_MediaViewer> {
         if (mounted) {
           setState(() {
             _imageAspectRatio = imageInfo.image.width / imageInfo.image.height;
+            _imageDimensions = Size(
+              imageInfo.image.width.toDouble(),
+              imageInfo.image.height.toDouble(),
+            );
           });
         }
         stream.removeListener(listener);
@@ -1779,13 +3677,24 @@ class _MediaViewerState extends State<_MediaViewer> {
           _seekBy(const Duration(seconds: 5), label: '+5 sec');
           return KeyEventResult.handled;
         }
+        if (widget.nextAsset != null) {
+          widget.onNavigate(widget.nextAsset!);
+          return KeyEventResult.handled;
+        }
         break;
       case LogicalKeyboardKey.arrowLeft:
         if (_isVideo) {
           _seekBy(const Duration(seconds: -5), label: '-5 sec');
           return KeyEventResult.handled;
         }
+        if (widget.previousAsset != null) {
+          widget.onNavigate(widget.previousAsset!);
+          return KeyEventResult.handled;
+        }
         break;
+      case LogicalKeyboardKey.keyI:
+        setState(() => _showInfo = !_showInfo);
+        return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
   }
@@ -1809,9 +3718,9 @@ class _MediaViewerState extends State<_MediaViewer> {
 
   void _handleMouseHover(PointerHoverEvent event) {
     final overHeaderControl =
-        event.localPosition.dy <= 58 &&
-        (event.localPosition.dx <= 58 ||
-            event.localPosition.dx >= _stageSize.width - 58);
+        event.localPosition.dy <= 58 ||
+        event.localPosition.dx <= 58 ||
+        event.localPosition.dx >= _stageSize.width - 58;
     final hoveringMedia = _fittedMediaRect(_stageSize)
         .contains(event.localPosition);
     if (_hovered != hoveringMedia || _hoveringHeader != overHeaderControl) {
@@ -1870,6 +3779,12 @@ class _MediaViewerState extends State<_MediaViewer> {
       case _ViewerAction.trash:
         widget.onTrash();
         break;
+      case _ViewerAction.moveToLocked:
+        widget.onMoveToLocked();
+        break;
+      case _ViewerAction.restore:
+        widget.onRestore();
+        break;
     }
   }
 
@@ -1878,7 +3793,7 @@ class _MediaViewerState extends State<_MediaViewer> {
     autofocus: true,
     onKeyEvent: _handleKeyEvent,
     child: Dialog.fullscreen(
-      backgroundColor: const Color(0xFF171917),
+      backgroundColor: const Color(0xFF0B0D0F),
       child: MouseRegion(
         onHover: _handleMouseHover,
         onExit: _handleMouseExit,
@@ -1976,6 +3891,19 @@ class _MediaViewerState extends State<_MediaViewer> {
                                 ],
                               ),
                             ),
+                            IconButton(
+                              tooltip: _showInfo
+                                  ? 'Close info (i)'
+                                  : 'Show info (i)',
+                              onPressed: () =>
+                                  setState(() => _showInfo = !_showInfo),
+                              color: Colors.white,
+                              icon: Icon(
+                                _showInfo
+                                    ? Icons.info_rounded
+                                    : Icons.info_outline_rounded,
+                              ),
+                            ),
                             PopupMenuButton<_ViewerAction>(
                               tooltip: 'Media actions',
                               padding: EdgeInsets.zero,
@@ -2003,7 +3931,8 @@ class _MediaViewerState extends State<_MediaViewer> {
                                 child: const _DropdownChevron(),
                               ),
                               itemBuilder: (context) => [
-                                PopupMenuItem(
+                                if (!widget.lockedMode)
+                                  PopupMenuItem(
                                   value: _ViewerAction.favorite,
                                   child: Row(
                                     children: [
@@ -2027,8 +3956,9 @@ class _MediaViewerState extends State<_MediaViewer> {
                                       ),
                                     ],
                                   ),
-                                ),
-                                const PopupMenuItem(
+                                  ),
+                                if (!widget.lockedMode)
+                                  const PopupMenuItem(
                                   value: _ViewerAction.rename,
                                   child: Row(
                                     children: [
@@ -2044,7 +3974,47 @@ class _MediaViewerState extends State<_MediaViewer> {
                                       ),
                                     ],
                                   ),
-                                ),
+                                  ),
+                                if (!widget.lockedMode)
+                                  const PopupMenuItem(
+                                    value: _ViewerAction.moveToLocked,
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          Icons.lock_outline_rounded,
+                                          color: Colors.white,
+                                          size: 19,
+                                        ),
+                                        SizedBox(width: 12),
+                                        Text(
+                                          'Move to Locked',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                if (widget.lockedMode)
+                                  const PopupMenuItem(
+                                    value: _ViewerAction.restore,
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          Icons.drive_file_move_outline,
+                                          color: Colors.white,
+                                          size: 19,
+                                        ),
+                                        SizedBox(width: 12),
+                                        Text(
+                                          'Restore to Library',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 const PopupMenuItem(
                                   value: _ViewerAction.trash,
                                   child: Row(
@@ -2098,6 +4068,56 @@ class _MediaViewerState extends State<_MediaViewer> {
                         ),
                       ),
                     ),
+                  if (widget.previousAsset != null)
+                    Positioned(
+                      left: 18,
+                      top: 0,
+                      bottom: 0,
+                      child: IgnorePointer(
+                        ignoring: !_showHeader,
+                        child: AnimatedOpacity(
+                          opacity: _showHeader ? 1 : 0,
+                          duration: const Duration(milliseconds: 180),
+                          child: Center(
+                            child: IconButton.filledTonal(
+                              tooltip: 'Previous photo',
+                              onPressed: () =>
+                                  widget.onNavigate(widget.previousAsset!),
+                              style: IconButton.styleFrom(
+                                backgroundColor: const Color(0x5523262A),
+                                foregroundColor: Colors.white,
+                              ),
+                              icon: const Icon(Icons.chevron_left_rounded),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (widget.nextAsset != null)
+                    Positioned(
+                      right: _showInfo ? 354 : 18,
+                      top: 0,
+                      bottom: 0,
+                      child: IgnorePointer(
+                        ignoring: !_showHeader,
+                        child: AnimatedOpacity(
+                          opacity: _showHeader ? 1 : 0,
+                          duration: const Duration(milliseconds: 180),
+                          child: Center(
+                            child: IconButton.filledTonal(
+                              tooltip: 'Next photo',
+                              onPressed: () =>
+                                  widget.onNavigate(widget.nextAsset!),
+                              style: IconButton.styleFrom(
+                                backgroundColor: const Color(0x5523262A),
+                                foregroundColor: Colors.white,
+                              ),
+                              icon: const Icon(Icons.chevron_right_rounded),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (_isVideo)
                     Positioned(
                       left: (constraints.maxWidth - mediaSize.width) / 2,
@@ -2117,29 +4137,284 @@ class _MediaViewerState extends State<_MediaViewer> {
                         ),
                       ),
                     ),
-                  Positioned(
-                    right: 22,
-                    bottom: 17,
-                    child: TextButton.icon(
-                      onPressed: widget.onAskAi,
-                      icon: const Icon(Icons.chat_bubble_outline, size: 18),
-                      label: const Text('Ask AI about this item'),
-                      style: TextButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        backgroundColor: const Color(0x55000000),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 9,
+                  if (!widget.lockedMode)
+                    Positioned(
+                      right: _showInfo ? 354 : 22,
+                      bottom: 17,
+                      child: TextButton.icon(
+                        onPressed: widget.onAskAi,
+                        icon: const Icon(Icons.chat_bubble_outline, size: 18),
+                        label: const Text('Ask AI about this item'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          backgroundColor: const Color(0x55000000),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 9,
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                  if (_showInfo)
+                    Positioned(
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      width: 340,
+                      child: Material(
+                        color: const Color(0xFF191C20),
+                        child: SafeArea(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(19, 12, 19, 18),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Expanded(
+                                      child: Text(
+                                        'Details',
+                                        style: TextStyle(
+                                          color: Color(0xFFE3E5E8),
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Close info',
+                                      onPressed: () =>
+                                          setState(() => _showInfo = false),
+                                      color: const Color(0xFF9AA0A6),
+                                      icon: const Icon(Icons.close_rounded),
+                                    ),
+                                  ],
+                                ),
+                                const Divider(color: Color(0xFF30343A)),
+                                Expanded(
+                                  child: ListView(
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              widget.asset.name,
+                                              style: const TextStyle(
+                                                color: Color(0xFFE3E5E8),
+                                                fontWeight: FontWeight.w600,
+                                                fontSize: 14,
+                                              ),
+                                            ),
+                                          ),
+                                          if (!widget.lockedMode)
+                                            IconButton(
+                                              tooltip: 'Rename',
+                                              onPressed: widget.onRename,
+                                              color: const Color(0xFF9AA0A6),
+                                              icon: const Icon(
+                                                Icons.edit_outlined,
+                                                size: 18,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                      _InfoLine(
+                                        label: 'Path',
+                                        value: widget.asset.path,
+                                      ),
+                                      _InfoLine(
+                                        label: 'Resolution',
+                                        value: _detailResolution,
+                                      ),
+                                      _InfoLine(
+                                        label: 'File size',
+                                        value: _formatBytes(widget.asset.size),
+                                      ),
+                                      _InfoLine(
+                                        label: 'Date',
+                                        value: _formatDate(
+                                          widget.asset.modifiedAt,
+                                        ),
+                                      ),
+                                      if (!widget.lockedMode)
+                                        ValueListenableBuilder<
+                                        Map<String, MediaAnalysis>
+                                      >(
+                                        valueListenable:
+                                            widget.analysisListenable,
+                                        builder: (context, analyses, _) {
+                                          final analysis =
+                                              analyses[widget.asset.path] ??
+                                              widget.analysis;
+                                          return Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              const SizedBox(height: 17),
+                                              const Text(
+                                                'AI description',
+                                                style: TextStyle(
+                                                  color: Color(0xFFE3E5E8),
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 7),
+                                              Text(
+                                                analysis?.description ??
+                                                    'No local description available.',
+                                                style: const TextStyle(
+                                                  color: Color(0xFF9AA0A6),
+                                                  height: 1.45,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                              for (final category in [
+                                                ('Scene', analysis?.sceneTags),
+                                                (
+                                                  'Subjects',
+                                                  analysis?.subjectTags,
+                                                ),
+                                                ('Pose', analysis?.poseTags),
+                                                (
+                                                  'Clothing',
+                                                  analysis?.clothingTags,
+                                                ),
+                                                (
+                                                  'Expression',
+                                                  analysis?.expressionTags,
+                                                ),
+                                                ('Tags', analysis?.tags),
+                                              ])
+                                                if (category.$2?.isNotEmpty ??
+                                                    false)
+                                                  _InfoTags(
+                                                    title: category.$1,
+                                                    tags: category.$2!,
+                                                  ),
+                                              if (analysis?.photorealismScore !=
+                                                      null ||
+                                                  analysis?.visualQualityScore !=
+                                                      null) ...[
+                                                const SizedBox(height: 14),
+                                                const Text(
+                                                  'Scores',
+                                                  style: TextStyle(
+                                                    color: Color(0xFFE3E5E8),
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                                if (analysis?.photorealismScore
+                                                    case final score?)
+                                                  _InfoLine(
+                                                    label: 'Photorealism',
+                                                    value: score.toStringAsFixed(
+                                                      2,
+                                                    ),
+                                                  ),
+                                                if (analysis?.visualQualityScore
+                                                    case final score?)
+                                                  _InfoLine(
+                                                    label: 'Visual quality',
+                                                    value: score.toStringAsFixed(
+                                                      2,
+                                                    ),
+                                                  ),
+                                              ],
+                                            ],
+                                          );
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               );
             },
           ),
         ),
       ),
+    ),
+  );
+}
+
+class _InfoLine extends StatelessWidget {
+  const _InfoLine({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(color: Color(0xFF9AA0A6), fontSize: 11),
+        ),
+        const SizedBox(height: 3),
+        SelectableText(
+          value,
+          style: const TextStyle(
+            color: Color(0xFFE3E5E8),
+            fontSize: 12,
+            height: 1.35,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _InfoTags extends StatelessWidget {
+  const _InfoTags({required this.title, required this.tags});
+
+  final String title;
+  final List<String> tags;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 14),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: const TextStyle(
+            color: Color(0xFFE3E5E8),
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 7),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final tag in tags)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF23272D),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Text(
+                  tag,
+                  style: const TextStyle(
+                    color: Color(0xFFCDD1D6),
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
     ),
   );
 }
@@ -2358,9 +4633,9 @@ class _ChatPanel extends StatelessWidget {
         border: Border.all(color: const Color(0xFF3B3D3B)),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x40000000),
-            blurRadius: 28,
-            offset: Offset(0, 10),
+            color: Color(0x22000000),
+            blurRadius: 16,
+            offset: Offset(0, 4),
           ),
         ],
       ),
@@ -3147,4 +5422,16 @@ String _formatDuration(Duration duration) {
   final minutes = duration.inMinutes.toString().padLeft(2, '0');
   final seconds = (duration.inSeconds % 60).toString().padLeft(2, '0');
   return '$minutes:$seconds';
+}
+
+String _formatThumbnailDuration(Duration duration) {
+  final totalSeconds = duration.inSeconds;
+  final hours = totalSeconds ~/ 3600;
+  final minutes = (totalSeconds ~/ 60) % 60;
+  final seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return '$hours:${minutes.toString().padLeft(2, '0')}:'
+        '${seconds.toString().padLeft(2, '0')}';
+  }
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }

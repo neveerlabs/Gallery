@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:crypto/crypto.dart';
@@ -88,6 +89,137 @@ class LocalLibrary {
     await file.writeAsString(jsonEncode(index), flush: true);
   }
 
+  Future<void> removeSemanticIndexEntries(Iterable<String> paths) async {
+    final file = File(_semanticIndexPath());
+    if (!await file.exists()) return;
+    final index = await readSemanticIndex();
+    var changed = false;
+    for (final path in paths) {
+      changed = index.remove(path) != null || changed;
+    }
+    if (changed) await saveSemanticIndex(index);
+  }
+
+  Future<bool> hasLockedPin() async {
+    final settings = await _readSettings();
+    return settings['lockedPinSalt'] is String &&
+        settings['lockedPinHash'] is String;
+  }
+
+  Future<void> saveLockedPin(String pin) async {
+    if (!RegExp(r'^\d{4,6}$').hasMatch(pin)) {
+      throw ArgumentError.value(pin, 'pin', 'PIN must contain 4 to 6 digits.');
+    }
+    final random = Random.secure();
+    final salt = List<int>.generate(16, (_) => random.nextInt(256))
+        .map((value) => value.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final settings = await _readSettings();
+    settings
+      ..['lockedPinSalt'] = salt
+      ..['lockedPinHash'] = sha256.convert(utf8.encode('$salt:$pin')).toString();
+    await _writeSettings(settings);
+  }
+
+  Future<bool> verifyLockedPin(String pin) async {
+    if (!RegExp(r'^\d{4,6}$').hasMatch(pin)) return false;
+    final settings = await _readSettings();
+    final salt = settings['lockedPinSalt'];
+    final expected = settings['lockedPinHash'];
+    if (salt is! String || expected is! String) return false;
+    final actualBytes = utf8.encode(
+      sha256.convert(utf8.encode('$salt:$pin')).toString(),
+    );
+    final expectedBytes = utf8.encode(expected);
+    if (actualBytes.length != expectedBytes.length) return false;
+    var difference = 0;
+    for (var index = 0; index < actualBytes.length; index++) {
+      difference |= actualBytes[index] ^ expectedBytes[index];
+    }
+    return difference == 0;
+  }
+
+  Future<List<MediaAsset>> listLocked(
+    String root, {
+    required bool unlocked,
+  }) async {
+    if (!unlocked) {
+      throw StateError('Unlock the Locked Folder before listing its media.');
+    }
+    final lockedDirectory = Directory(p.join(root, '.locked'));
+    if (!await lockedDirectory.exists()) return const [];
+    await _secureLockedDirectory(lockedDirectory.path);
+    final assets = <MediaAsset>[];
+    await for (final entity in lockedDirectory.list(followLinks: false)) {
+      if (entity is! File ||
+          await FileSystemEntity.type(entity.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          MediaAsset.kindForPath(entity.path) == null) {
+        continue;
+      }
+      assets.add(await MediaAsset.fromFile(entity, root: root));
+    }
+    assets.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+    return assets;
+  }
+
+  Future<MediaAsset> moveToLocked(MediaAsset asset, String root) async {
+    final source = File(asset.path);
+    final sourcePath = p.normalize(p.absolute(source.path));
+    final rootPath = p.normalize(p.absolute(root));
+    final lockedPath = p.join(rootPath, '.locked');
+    if (!p.isWithin(rootPath, sourcePath) ||
+        p.isWithin(lockedPath, sourcePath) ||
+        await FileSystemEntity.type(sourcePath, followLinks: false) !=
+            FileSystemEntityType.file) {
+      throw FileSystemException(
+        'This media file cannot be moved into the Locked Folder.',
+        asset.path,
+      );
+    }
+    final destinationDirectory = Directory(lockedPath);
+    await destinationDirectory.create(recursive: true);
+    await _secureLockedDirectory(lockedPath);
+    final destination = _uniquePath(lockedPath, p.basename(asset.path));
+    final moved = await source.rename(destination);
+    return MediaAsset.fromFile(moved, root: rootPath);
+  }
+
+  Future<MediaAsset> restoreFromLocked(MediaAsset asset, String root) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final sourcePath = p.normalize(p.absolute(asset.path));
+    final lockedPath = p.join(rootPath, '.locked');
+    await _secureLockedDirectory(lockedPath);
+    if (!p.isWithin(lockedPath, sourcePath) ||
+        await FileSystemEntity.type(sourcePath, followLinks: false) !=
+            FileSystemEntityType.file) {
+      throw FileSystemException(
+        'This media file is not in the Locked Folder.',
+        asset.path,
+      );
+    }
+    final destination = _uniquePath(rootPath, p.basename(asset.path));
+    final restored = await File(sourcePath).rename(destination);
+    return MediaAsset.fromFile(restored, root: rootPath);
+  }
+
+  Future<void> _secureLockedDirectory(String path) async {
+    if (await FileSystemEntity.type(path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'The Locked Folder path is not a real directory.',
+        path,
+      );
+    }
+    final result = await Process.run('chmod', ['700', path]);
+    if (result.exitCode != 0) {
+      throw FileSystemException(
+        'Could not secure the Locked Folder directory.',
+        path,
+      );
+    }
+  }
+
   static String _semanticIndexPath() {
     final home = Platform.environment['HOME'];
     if (home == null || home.isEmpty) {
@@ -116,21 +248,25 @@ class LocalLibrary {
       );
     }
     final assets = <MediaAsset>[];
-    await for (final entity in directory.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (assets.length >= _maxItems) break;
-      final relative = p.relative(entity.path, from: root);
-      if (p.split(relative).any((part) => part.startsWith('.'))) continue;
-      if (entity is! File ||
-          await FileSystemEntity.type(entity.path, followLinks: false) ==
-              FileSystemEntityType.link) {
-        continue;
+    Future<void> visit(Directory current) async {
+      if (assets.length >= _maxItems) return;
+      await for (final entity in current.list(followLinks: false)) {
+        if (assets.length >= _maxItems) break;
+        if (p.basename(entity.path).startsWith('.')) continue;
+        final type = await FileSystemEntity.type(
+          entity.path,
+          followLinks: false,
+        );
+        if (type == FileSystemEntityType.directory && entity is Directory) {
+          await visit(entity);
+          continue;
+        }
+        if (type != FileSystemEntityType.file || entity is! File) continue;
+        if (MediaAsset.kindForPath(entity.path) == null) continue;
+        assets.add(await MediaAsset.fromFile(entity, root: root));
       }
-      if (MediaAsset.kindForPath(entity.path) == null) continue;
-      assets.add(await MediaAsset.fromFile(entity, root: root));
     }
+    await visit(directory);
     assets.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
     return assets;
   }
@@ -291,19 +427,10 @@ class LocalLibrary {
 
   Future<String?> videoThumbnail(MediaAsset asset) async {
     if (asset.kind != MediaKind.video) return null;
-    final home = Platform.environment['HOME'];
-    if (home == null || home.isEmpty) return null;
-    final config = Platform.environment['XDG_CACHE_HOME'];
-    final cacheRoot = config == null || config.isEmpty
-        ? p.join(home, '.cache')
-        : config;
-    final thumbnailDirectory = Directory(
-      p.join(cacheRoot, 'gallery', 'video-thumbnails'),
-    );
+    final thumbnailDirectory = _videoThumbnailDirectory();
+    if (thumbnailDirectory == null) return null;
     await thumbnailDirectory.create(recursive: true);
-    final sourceStamp =
-        '${asset.path}:${asset.modifiedAt.microsecondsSinceEpoch}:${asset.size}';
-    final digest = sha1.convert(utf8.encode(sourceStamp)).toString();
+    final digest = _videoCacheDigest(asset);
     final thumbnail = File(p.join(thumbnailDirectory.path, '$digest.jpg'));
     if (await thumbnail.exists() && await thumbnail.length() > 0) {
       return thumbnail.path;
@@ -338,17 +465,83 @@ class LocalLibrary {
     return thumbnail.path;
   }
 
+  Future<Duration?> videoDuration(MediaAsset asset) async {
+    if (asset.kind != MediaKind.video) return null;
+    final thumbnailDirectory = _videoThumbnailDirectory();
+    if (thumbnailDirectory == null) return null;
+    await thumbnailDirectory.create(recursive: true);
+    final cachePath = p.join(
+      thumbnailDirectory.path,
+      '${_videoCacheDigest(asset)}.duration',
+    );
+    final cachedFile = File(cachePath);
+    if (await cachedFile.exists()) {
+      final cachedMicros = int.tryParse(await cachedFile.readAsString());
+      if (cachedMicros != null && cachedMicros >= 0) {
+        return Duration(microseconds: cachedMicros);
+      }
+    }
+
+    final probe = await Process.run('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      asset.path,
+    ]).timeout(const Duration(seconds: 8));
+    if (probe.exitCode != 0) {
+      throw ProcessException(
+        'ffprobe',
+        [asset.path],
+        probe.stderr.toString(),
+        probe.exitCode,
+      );
+    }
+    final seconds = double.tryParse(probe.stdout.toString().trim());
+    if (seconds == null || !seconds.isFinite || seconds < 0) {
+      throw StateError('Could not read the duration of ${asset.name}.');
+    }
+    final duration = Duration(microseconds: (seconds * 1000000).round());
+    await cachedFile.writeAsString(
+      duration.inMicroseconds.toString(),
+      flush: true,
+    );
+    return duration;
+  }
+
+  Directory? _videoThumbnailDirectory() {
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return null;
+    final config = Platform.environment['XDG_CACHE_HOME'];
+    final cacheRoot = config == null || config.isEmpty
+        ? p.join(home, '.cache')
+        : config;
+    return Directory(p.join(cacheRoot, 'gallery', 'video-thumbnails'));
+  }
+
+  String _videoCacheDigest(MediaAsset asset) {
+    final sourceStamp =
+        '${asset.path}:${asset.modifiedAt.microsecondsSinceEpoch}:${asset.size}';
+    return sha1.convert(utf8.encode(sourceStamp)).toString();
+  }
+
   String _uniquePath(String directory, String filename) {
     final initial = p.join(directory, filename);
-    if (!File(initial).existsSync()) return initial;
+    if (!_pathExists(initial)) return initial;
     final stem = p.basenameWithoutExtension(filename);
     final extension = p.extension(filename);
     for (var index = 1; index < 100000; index++) {
       final candidate = p.join(directory, '$stem ($index)$extension');
-      if (!File(candidate).existsSync()) return candidate;
+      if (!_pathExists(candidate)) return candidate;
     }
     throw StateError('Could not find a unique filename for $filename.');
   }
+
+  bool _pathExists(String path) =>
+      FileSystemEntity.typeSync(path, followLinks: false) !=
+      FileSystemEntityType.notFound;
 }
 
 String normalizedMediaName(String currentName, String requested) {

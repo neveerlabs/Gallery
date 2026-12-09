@@ -14,6 +14,43 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+static gboolean set_window_icon_from_file(GtkWindow* window,
+                                          const gchar* path) {
+  if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+    return FALSE;
+  }
+  g_autoptr(GError) error = nullptr;
+  if (!gtk_window_set_icon_from_file(window, path, &error)) {
+    g_warning("Could not load Gallery window icon: %s", error->message);
+    return FALSE;
+  }
+  g_clear_error(&error);
+  if (!gtk_window_set_default_icon_from_file(path, &error)) {
+    g_warning("Could not set Gallery default icon: %s", error->message);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void set_window_icon(GtkWindow* window) {
+  g_autofree gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
+  g_autofree gchar* executable_directory =
+      executable == nullptr ? nullptr : g_path_get_dirname(executable);
+  g_autofree gchar* bundled_icon =
+      executable_directory == nullptr
+          ? nullptr
+          : g_build_filename(executable_directory, "data", "app_icon.png",
+                             nullptr);
+  if (bundled_icon != nullptr &&
+      set_window_icon_from_file(window, bundled_icon)) {
+    return;
+  }
+  g_autofree gchar* source_icon =
+      g_build_filename(GALLERY_SOURCE_DIR, "runner", "assets", "app_icon.png",
+                       nullptr);
+  set_window_icon_from_file(window, source_icon);
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
@@ -25,6 +62,7 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_title(window, "Gallery");
+  set_window_icon(window);
 
   // Use a header bar when running in GNOME as this is the common style used
   // by applications and is the setup most users will be using (e.g. Ubuntu

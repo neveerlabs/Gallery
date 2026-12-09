@@ -9,6 +9,7 @@ import 'package:gallery/models/media_asset.dart';
 import 'package:gallery/services/chat_store.dart';
 import 'package:gallery/services/gemini_service.dart';
 import 'package:gallery/services/local_library.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -945,6 +946,62 @@ void main() {
     );
   });
 
+  test('purges AI analysis, embedding, and attachment references on lock', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-locked-ai-purge-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final store = ChatStore(databasePath: '${directory.path}/chat.sqlite3');
+    const lockedPath = '/media/.locked/private.jpg';
+    const otherPath = '/media/public.jpg';
+    final lockedMessage = await store.addMessage(
+      role: 'user',
+      content: 'Describe the private photo',
+      mediaPaths: const [lockedPath],
+    );
+    final otherMessage = await store.addMessage(
+      role: 'user',
+      content: 'Describe the public photo',
+      mediaPaths: const [otherPath],
+    );
+    await store.saveMessageEmbedding(
+      message: lockedMessage,
+      indexedContent: 'private photo description',
+      values: const [1, 0],
+    );
+    await store.saveMessageEmbedding(
+      message: otherMessage,
+      indexedContent: 'public photo description',
+      values: const [0, 1],
+    );
+    await store.saveMediaAnalysis(
+      const MediaAnalysis(
+        path: lockedPath,
+        originalName: 'private.jpg',
+        signature: '1:1',
+        description: 'Private AI description',
+        suggestedName: null,
+        tags: ['private'],
+        confidence: 0.9,
+        error: null,
+        analyzedAt: '2026-12-09T00:00:00.000Z',
+      ),
+    );
+    await store.recordMediaReferencesUsed([lockedPath, otherPath]);
+
+    await store.removeMediaReferences([lockedPath]);
+
+    final messages = await store.loadMessages();
+    final embeddings = await store.loadMessageEmbeddings();
+    expect(messages.first.mediaPaths, isEmpty);
+    expect(messages.last.mediaPaths, [otherPath]);
+    expect(embeddings.keys, contains(otherMessage.id));
+    expect(embeddings.keys, isNot(contains(lockedMessage.id)));
+    expect(await store.loadMediaAnalyses(), isEmpty);
+    expect(await store.loadMediaReferenceUsage(), {otherPath: 1});
+    await store.close();
+  });
+
   test('scans nested media and marks generated images', () async {
     final directory = await Directory.systemTemp.createTemp('gallery-scan-');
     addTearDown(() => directory.delete(recursive: true));
@@ -969,5 +1026,100 @@ void main() {
       assets.singleWhere((asset) => asset.path == output.path).kind,
       MediaKind.generated,
     );
+  });
+
+  test('does not scan media inside the locked directory', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-locked-scan-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final locked = Directory('${directory.path}/.locked/nested')
+      ..createSync(recursive: true);
+    final visible = File('${directory.path}/visible.jpg')
+      ..writeAsBytesSync([1]);
+    File('${locked.path}/private.png').writeAsBytesSync([1]);
+
+    final assets = await LocalLibrary(
+      settingsPath: '${directory.path}/settings.json',
+    ).scan(directory.path);
+
+    expect(assets.map((asset) => asset.path), [visible.path]);
+  });
+
+  test('moves media into and restores it from the locked directory', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-locked-move-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final settings = '${directory.path}/settings.json';
+    final source = File('${directory.path}/photo.jpg')..writeAsBytesSync([1]);
+    final library = LocalLibrary(settingsPath: settings);
+    final asset = await MediaAsset.fromFile(source, root: directory.path);
+
+    final moved = await library.moveToLocked(asset, directory.path);
+    expect(moved.path, startsWith('${directory.path}/.locked/'));
+    expect(await File(moved.path).readAsBytes(), [1]);
+    File('${directory.path}/photo.jpg').writeAsBytesSync([2]);
+    expect(
+      (await library.listLocked(directory.path, unlocked: true)).map(
+        (item) => item.path,
+      ),
+      [moved.path],
+    );
+
+    final restored = await library.restoreFromLocked(moved, directory.path);
+    expect(restored.path, '${directory.path}/photo (1).jpg');
+    expect(await File(restored.path).readAsBytes(), [1]);
+    expect(await File(source.path).readAsBytes(), [2]);
+  });
+
+  test('keeps duplicate filenames distinct in the locked directory', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-locked-collisions-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final firstFile = File('${directory.path}/first/photo.jpg')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([1]);
+    final secondFile = File('${directory.path}/second/photo.jpg')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([2]);
+    final library = LocalLibrary(
+      settingsPath: '${directory.path}/settings.json',
+    );
+    final first = await MediaAsset.fromFile(firstFile, root: directory.path);
+    final second = await MediaAsset.fromFile(secondFile, root: directory.path);
+
+    final movedFirst = await library.moveToLocked(first, directory.path);
+    final movedSecond = await library.moveToLocked(second, directory.path);
+
+    expect(p.basename(movedFirst.path), 'photo.jpg');
+    expect(p.basename(movedSecond.path), 'photo (1).jpg');
+    expect(await File(movedFirst.path).readAsBytes(), [1]);
+    expect(await File(movedSecond.path).readAsBytes(), [2]);
+    await expectLater(
+      library.listLocked(directory.path, unlocked: false),
+      throwsStateError,
+    );
+  });
+
+  test('stores only a salted hash for a locked-folder PIN', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-locked-pin-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final settings = File('${directory.path}/settings.json');
+    final library = LocalLibrary(settingsPath: settings.path);
+
+    expect(await library.hasLockedPin(), isFalse);
+    await library.saveLockedPin('4826');
+
+    expect(await library.hasLockedPin(), isTrue);
+    expect(await library.verifyLockedPin('4826'), isTrue);
+    expect(await library.verifyLockedPin('1111'), isFalse);
+    final savedSettings = await settings.readAsString();
+    expect(savedSettings, contains('lockedPinSalt'));
+    expect(savedSettings, contains('lockedPinHash'));
+    expect(savedSettings, isNot(contains('"4826"')));
   });
 }
