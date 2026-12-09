@@ -139,7 +139,9 @@ class _GalleryHomeState extends State<GalleryHome>
   Timer? _toastTimer;
   bool _lockedViewerOpen = false;
   StreamSubscription<FileSystemEvent>? _folderWatcher;
+  StreamSubscription<FileSystemEvent>? _lockedFolderWatcher;
   Timer? _folderDebounce;
+  Timer? _lockedFolderDebounce;
   Future<void>? _chatLoadFuture;
 
   @override
@@ -163,7 +165,9 @@ class _GalleryHomeState extends State<GalleryHome>
     _lockedIdleTimer?.cancel();
     _toastTimer?.cancel();
     _folderWatcher?.cancel();
+    _lockedFolderWatcher?.cancel();
     _folderDebounce?.cancel();
+    _lockedFolderDebounce?.cancel();
     _searchController.dispose();
     _chatController.dispose();
     _chatScrollController.dispose();
@@ -263,6 +267,9 @@ class _GalleryHomeState extends State<GalleryHome>
 
   void _lockLockedFolder() {
     _lockedIdleTimer?.cancel();
+    _lockedFolderWatcher?.cancel();
+    _lockedFolderWatcher = null;
+    _lockedFolderDebounce?.cancel();
     _lockedWindowUnfocused = false;
     if (!_lockedUnlocked && _lockedAssets.isEmpty) return;
     if (_lockedViewerOpen && mounted) {
@@ -329,6 +336,7 @@ class _GalleryHomeState extends State<GalleryHome>
         _lockedWindowUnfocused = false;
         _selectedPaths.clear();
       });
+      unawaited(_startLockedFolderWatcher(root));
       _refreshLockedIdleTimer();
       return true;
     } catch (error) {
@@ -433,11 +441,13 @@ class _GalleryHomeState extends State<GalleryHome>
 
   void _startFolderWatcher(String root) {
     _folderWatcher?.cancel();
+    _folderDebounce?.cancel();
     final lockedDirectory = p.normalize(p.absolute(p.join(root, '.locked')));
-    _folderWatcher = Directory(root)
-        .watch(recursive: true)
+    _folderWatcher = _library
+        .watchRoot(root)
         .listen(
           (event) {
+            if (_root != root) return;
             final changedPath = p.normalize(p.absolute(event.path));
             if (p.equals(changedPath, lockedDirectory) ||
                 p.isWithin(lockedDirectory, changedPath)) {
@@ -445,13 +455,88 @@ class _GalleryHomeState extends State<GalleryHome>
             }
             _folderDebounce?.cancel();
             _folderDebounce = Timer(const Duration(milliseconds: 500), () {
-              if (mounted && !_scanning) _scan();
+              if (mounted) _scan();
             });
           },
           onError: (Object error) {
-            _showError('Could not watch this folder: $error');
+            if (_root == root) {
+              _showError('Could not watch this folder: $error');
+            }
           },
         );
+  }
+
+  Future<void> _startLockedFolderWatcher(String root) async {
+    _lockedFolderWatcher?.cancel();
+    _lockedFolderWatcher = null;
+    _lockedFolderDebounce?.cancel();
+    try {
+      final events = await _library.watchLocked(root);
+      if (!mounted ||
+          !_lockedUnlocked ||
+          _section != _GallerySection.locked ||
+          _root != root) {
+        return;
+      }
+      final lockedDirectory = p.normalize(p.absolute(p.join(root, '.locked')));
+      _lockedFolderWatcher = events.listen(
+        (event) {
+          final changedPath = p.normalize(p.absolute(event.path));
+          if (!p.equals(changedPath, lockedDirectory) &&
+              !p.isWithin(lockedDirectory, changedPath)) {
+            return;
+          }
+          _lockedFolderDebounce?.cancel();
+          _lockedFolderDebounce = Timer(
+            const Duration(milliseconds: 350),
+            () => _refreshLockedAssets(root),
+          );
+        },
+        onError: (Object error) {
+          if (_root == root && _lockedUnlocked) {
+            _showError('Could not watch the Locked Folder: $error');
+          }
+        },
+      );
+    } catch (error) {
+      if (_root == root && _lockedUnlocked) {
+        _showError('Could not watch the Locked Folder: $error');
+      }
+    }
+  }
+
+  Future<void> _refreshLockedAssets(String root) async {
+    if (!mounted ||
+        !_lockedUnlocked ||
+        _section != _GallerySection.locked ||
+        _root != root) {
+      return;
+    }
+    try {
+      final assets = await _library.listLocked(root, unlocked: true);
+      if (!mounted ||
+          !_lockedUnlocked ||
+          _section != _GallerySection.locked ||
+          _root != root) {
+        return;
+      }
+      final lockedDirectory = p.normalize(p.absolute(p.join(root, '.locked')));
+      final currentPaths = assets
+          .map((asset) => p.normalize(p.absolute(asset.path)))
+          .toSet();
+      setState(() {
+        _lockedAssets = assets;
+        _selectedPaths.removeWhere(
+          (path) {
+            final normalizedPath = p.normalize(p.absolute(path));
+            return p.isWithin(lockedDirectory, normalizedPath) &&
+                !currentPaths.contains(normalizedPath);
+          },
+        );
+      });
+    } catch (error) {
+      _showError('Could not sync Locked Folder changes: $error');
+    }
   }
 
   Future<void> _chooseRoot() async {
@@ -488,7 +573,7 @@ class _GalleryHomeState extends State<GalleryHome>
         _selectedFolderPath = null;
         _searchController.clear();
         _selectedPaths.clear();
-        _scanning = true;
+        _scanning = false;
       });
       await _scan();
     } catch (error) {
@@ -506,14 +591,39 @@ class _GalleryHomeState extends State<GalleryHome>
     setState(() => _scanning = true);
     try {
       final assets = await _library.scan(root);
-      if (!mounted) return;
+      if (!mounted || _root != root) return;
+      final previousPaths = _assets.map((asset) => asset.path).toSet();
+      final currentPaths = assets.map((asset) => asset.path).toSet();
+      final removedPaths = previousPaths.difference(currentPaths);
+      var selectedFolderExists = true;
+      final selectedFolder = _selectedFolderPath;
+      if (selectedFolder != null) {
+        try {
+          selectedFolderExists = await Directory(selectedFolder).exists();
+        } catch (error) {
+          _showError('Could not inspect the selected folder: $error');
+        }
+      }
+      if (!mounted || _root != root) return;
       setState(() {
         _assets = assets;
-        _scanning = false;
+        if (removedPaths.isNotEmpty) {
+          _favorites.removeAll(removedPaths);
+          _selectedPaths.removeAll(removedPaths);
+          _forgetAiReferences(removedPaths);
+        }
+        if (!selectedFolderExists && _selectedFolderPath == selectedFolder) {
+          _selectedFolderPath = null;
+        }
       });
+      if (removedPaths.isNotEmpty) {
+        await _purgeDeletedMedia(removedPaths);
+      }
+      if (!mounted || _root != root) return;
+      setState(() => _scanning = false);
       unawaited(_queueMediaAnalysis(root, assets));
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || _root != root) return;
       setState(() => _scanning = false);
       _showError('Could not scan this folder: $error');
     } finally {

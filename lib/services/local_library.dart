@@ -271,6 +271,18 @@ class LocalLibrary {
     return assets;
   }
 
+  Stream<FileSystemEvent> watchRoot(String root) =>
+      Directory(root).watch(recursive: true);
+
+  Future<Stream<FileSystemEvent>> watchLocked(String root) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final lockedDirectory = Directory(p.join(rootPath, '.locked'));
+    await lockedDirectory.create(recursive: true);
+    await _secureLockedDirectory(lockedDirectory.path);
+    // Watching the parent also detects deletion and recreation of `.locked`.
+    return Directory(rootPath).watch(recursive: true);
+  }
+
   Future<List<MediaAsset>> importFiles(String root, List<String> paths) async {
     final imported = <MediaAsset>[];
     for (final sourcePath in paths) {
