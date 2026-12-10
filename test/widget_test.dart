@@ -113,6 +113,65 @@ void main() {
     expect(find.text('Gemini settings'), findsOneWidget);
   });
 
+  testWidgets('left navigation collapses and expands without overflow', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(library: _EmptyLibrary(), chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    final sidebar = find.ancestor(
+      of: find.byTooltip('Collapse sidebar'),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is AnimatedContainer &&
+            widget.margin == const EdgeInsets.all(8),
+      ),
+    );
+    expect(
+      tester.widget<AnimatedContainer>(sidebar.first).constraints?.maxWidth,
+      196,
+    );
+
+    await tester.tap(find.byTooltip('Collapse sidebar'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byTooltip('Expand sidebar'), findsOneWidget);
+    final collapsedSidebar = find.ancestor(
+      of: find.byTooltip('Expand sidebar'),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is AnimatedContainer &&
+            widget.margin == const EdgeInsets.all(8),
+      ),
+    );
+    expect(
+      tester
+          .widget<AnimatedContainer>(collapsedSidebar.first)
+          .constraints
+          ?.maxWidth,
+      58,
+    );
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byTooltip('Expand sidebar'));
+    expect(tester.takeException(), isNull, reason: 'immediately after tap');
+    for (var frame = 0; frame < 20; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(tester.takeException(), isNull, reason: 'animation frame $frame');
+    }
+    expect(find.byTooltip('Collapse sidebar'), findsOneWidget);
+    expect(
+      tester.widget<AnimatedContainer>(sidebar.first).constraints?.maxWidth,
+      196,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('chat message attachments render above compact user bubbles', (
     tester,
   ) async {
