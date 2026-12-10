@@ -946,61 +946,64 @@ void main() {
     );
   });
 
-  test('purges AI analysis, embedding, and attachment references on lock', () async {
-    final directory = await Directory.systemTemp.createTemp(
-      'gallery-locked-ai-purge-',
-    );
-    addTearDown(() => directory.delete(recursive: true));
-    final store = ChatStore(databasePath: '${directory.path}/chat.sqlite3');
-    const lockedPath = '/media/.locked/private.jpg';
-    const otherPath = '/media/public.jpg';
-    final lockedMessage = await store.addMessage(
-      role: 'user',
-      content: 'Describe the private photo',
-      mediaPaths: const [lockedPath],
-    );
-    final otherMessage = await store.addMessage(
-      role: 'user',
-      content: 'Describe the public photo',
-      mediaPaths: const [otherPath],
-    );
-    await store.saveMessageEmbedding(
-      message: lockedMessage,
-      indexedContent: 'private photo description',
-      values: const [1, 0],
-    );
-    await store.saveMessageEmbedding(
-      message: otherMessage,
-      indexedContent: 'public photo description',
-      values: const [0, 1],
-    );
-    await store.saveMediaAnalysis(
-      const MediaAnalysis(
-        path: lockedPath,
-        originalName: 'private.jpg',
-        signature: '1:1',
-        description: 'Private AI description',
-        suggestedName: null,
-        tags: ['private'],
-        confidence: 0.9,
-        error: null,
-        analyzedAt: '2026-12-09T00:00:00.000Z',
-      ),
-    );
-    await store.recordMediaReferencesUsed([lockedPath, otherPath]);
+  test(
+    'purges AI analysis, embedding, and attachment references on lock',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-locked-ai-purge-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final store = ChatStore(databasePath: '${directory.path}/chat.sqlite3');
+      const lockedPath = '/media/.locked/private.jpg';
+      const otherPath = '/media/public.jpg';
+      final lockedMessage = await store.addMessage(
+        role: 'user',
+        content: 'Describe the private photo',
+        mediaPaths: const [lockedPath],
+      );
+      final otherMessage = await store.addMessage(
+        role: 'user',
+        content: 'Describe the public photo',
+        mediaPaths: const [otherPath],
+      );
+      await store.saveMessageEmbedding(
+        message: lockedMessage,
+        indexedContent: 'private photo description',
+        values: const [1, 0],
+      );
+      await store.saveMessageEmbedding(
+        message: otherMessage,
+        indexedContent: 'public photo description',
+        values: const [0, 1],
+      );
+      await store.saveMediaAnalysis(
+        const MediaAnalysis(
+          path: lockedPath,
+          originalName: 'private.jpg',
+          signature: '1:1',
+          description: 'Private AI description',
+          suggestedName: null,
+          tags: ['private'],
+          confidence: 0.9,
+          error: null,
+          analyzedAt: '2026-12-09T00:00:00.000Z',
+        ),
+      );
+      await store.recordMediaReferencesUsed([lockedPath, otherPath]);
 
-    await store.removeMediaReferences([lockedPath]);
+      await store.removeMediaReferences([lockedPath]);
 
-    final messages = await store.loadMessages();
-    final embeddings = await store.loadMessageEmbeddings();
-    expect(messages.first.mediaPaths, isEmpty);
-    expect(messages.last.mediaPaths, [otherPath]);
-    expect(embeddings.keys, contains(otherMessage.id));
-    expect(embeddings.keys, isNot(contains(lockedMessage.id)));
-    expect(await store.loadMediaAnalyses(), isEmpty);
-    expect(await store.loadMediaReferenceUsage(), {otherPath: 1});
-    await store.close();
-  });
+      final messages = await store.loadMessages();
+      final embeddings = await store.loadMessageEmbeddings();
+      expect(messages.first.mediaPaths, isEmpty);
+      expect(messages.last.mediaPaths, [otherPath]);
+      expect(embeddings.keys, contains(otherMessage.id));
+      expect(embeddings.keys, isNot(contains(lockedMessage.id)));
+      expect(await store.loadMediaAnalyses(), isEmpty);
+      expect(await store.loadMediaReferenceUsage(), {otherPath: 1});
+      await store.close();
+    },
+  );
 
   test('scans nested media and marks generated images', () async {
     final directory = await Directory.systemTemp.createTemp('gallery-scan-');
@@ -1061,9 +1064,10 @@ void main() {
     expect(await File(moved.path).readAsBytes(), [1]);
     File('${directory.path}/photo.jpg').writeAsBytesSync([2]);
     expect(
-      (await library.listLocked(directory.path, unlocked: true)).map(
-        (item) => item.path,
-      ),
+      (await library.listLocked(
+        directory.path,
+        unlocked: true,
+      )).map((item) => item.path),
       [moved.path],
     );
 
@@ -1112,7 +1116,7 @@ void main() {
     final library = LocalLibrary(settingsPath: settingsPath);
     final favoritePaths = [
       '${directory.path}/second.jpg',
-      '${directory.path}/first.png',
+      '${directory.path}/nested/../first.png',
       '${directory.path}/second.jpg',
     ];
 
@@ -1125,6 +1129,41 @@ void main() {
       '${directory.path}/second.jpg',
     ]);
     expect(await reopened.readRoot(), directory.path);
+  });
+
+  test('serializes concurrent favorite and settings writes', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-favorite-writes-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final library = LocalLibrary(
+      settingsPath: '${directory.path}/settings.json',
+    );
+    final earlierFavorite = '${directory.path}/earlier.jpg';
+    final laterFavorite = '${directory.path}/later.jpg';
+
+    await Future.wait([
+      library.saveFavoritePaths([earlierFavorite]),
+      library.saveApiKeys(['test-key']),
+      library.saveRoot(directory.path),
+      library.saveFavoritePaths([laterFavorite]),
+    ]);
+
+    expect(await library.readFavoritePaths(), [laterFavorite]);
+    expect(await library.readApiKeys(), ['test-key']);
+    expect(await library.readRoot(), directory.path);
+  });
+
+  test('rejects malformed saved favorite paths', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-invalid-favorites-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final settings = File('${directory.path}/settings.json')
+      ..writeAsStringSync('{"favoriteMediaPaths":["/valid.jpg", 2]}');
+    final library = LocalLibrary(settingsPath: settings.path);
+
+    await expectLater(library.readFavoritePaths(), throwsFormatException);
   });
 
   test('stores only a salted hash for a locked-folder PIN', () async {

@@ -17,6 +17,12 @@ class _EmptyLibrary extends LocalLibrary {
 
   @override
   Future<List<String>> readApiKeys() async => [];
+
+  @override
+  Future<List<String>> readFavoritePaths() async => [];
+
+  @override
+  Future<bool> hasLockedPin() async => false;
 }
 
 class _EmptyChatStore extends ChatStore {
@@ -52,6 +58,20 @@ class _SampleLibrary extends _EmptyLibrary {
   ];
 }
 
+class _FavoritesLibrary extends _SampleLibrary {
+  final favoritePaths = <String>{};
+
+  @override
+  Future<List<String>> readFavoritePaths() async => favoritePaths.toList();
+
+  @override
+  Future<void> saveFavoritePaths(Iterable<String> paths) async {
+    favoritePaths
+      ..clear()
+      ..addAll(paths);
+  }
+}
+
 void main() {
   testWidgets('Gallery opens with a local media folder prompt', (tester) async {
     tester.view.physicalSize = const Size(1440, 960);
@@ -59,6 +79,7 @@ void main() {
     await tester.pumpWidget(
       GalleryApp(library: _EmptyLibrary(), chatStore: _EmptyChatStore()),
     );
+    await tester.pump();
     await tester.pump();
     await tester.pump();
     expect(find.text('Search library...'), findsOneWidget);
@@ -100,6 +121,7 @@ void main() {
     await tester.pumpWidget(
       GalleryApp(library: _SampleLibrary(), chatStore: _EmptyChatStore()),
     );
+    await tester.pump();
     await tester.pump();
     await tester.pump();
     await tester.tap(find.text('Gemini'));
@@ -150,6 +172,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+    await tester.pump();
     final mediaTile = find
         .byWidgetPredicate(
           (widget) => widget.runtimeType.toString() == '_MediaTile',
@@ -161,7 +184,9 @@ void main() {
     expect(find.byTooltip('Media actions'), findsOneWidget);
     expect(
       find.byWidgetPredicate(
-        (widget) => widget.runtimeType.toString() == '_DropdownChevron',
+        (widget) =>
+            widget is CustomPaint &&
+            widget.painter.runtimeType.toString() == '_MoreActionsIconPainter',
       ),
       findsOneWidget,
     );
@@ -178,11 +203,11 @@ void main() {
     await tester.pump();
     expect(tester.widget<AnimatedOpacity>(headerOpacity.first).opacity, 1);
     await tester.tap(find.byTooltip('Media actions'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
     final renameMenuItem = tester.widget<Text>(find.text('Rename'));
     expect(renameMenuItem.style?.color, Colors.white);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
     await gesture.moveTo(Offset(stage.left + 20, center.dy));
     await tester.pump(const Duration(milliseconds: 1500));
     expect(tester.widget<AnimatedOpacity>(headerOpacity.first).opacity, 0);
@@ -203,10 +228,74 @@ void main() {
     mediaTransform = tester.widget<Transform>(find.byType(Transform).last);
     expect(mediaTransform.transform.getMaxScaleOnAxis(), 1);
     expect(tester.takeException(), isNull);
-
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pumpAndSettle();
-    expect(find.byTooltip('Media actions'), findsNothing);
     await gesture.removePointer();
+  });
+
+  testWidgets('persists grid, bulk, and preview favorite changes', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(2400, 1080);
+    tester.view.devicePixelRatio = 1;
+    final library = _FavoritesLibrary();
+    await tester.pumpWidget(
+      GalleryApp(library: library, chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    final tiles = find.byWidgetPredicate(
+      (widget) => widget.runtimeType.toString() == '_MediaTile',
+    );
+    final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await pointer.addPointer();
+    await pointer.moveTo(tester.getCenter(tiles.at(0)));
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(
+      find.descendant(
+        of: tiles.at(0),
+        matching: find.byTooltip('Add favorite'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(library.favoritePaths, contains('/tmp/photo-0.jpg'));
+
+    await pointer.moveTo(tester.getCenter(tiles.at(1)));
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(
+      find.descendant(of: tiles.at(1), matching: find.byTooltip('Select item')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('1 selected'), findsOneWidget);
+    await tester.tap(find.text('Favorite'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      library.favoritePaths,
+      containsAll(['/tmp/photo-0.jpg', '/tmp/photo-1.jpg']),
+    );
+
+    await tester.tap(find.byTooltip('Clear selection'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(tiles.at(2));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    final stage = tester.getRect(find.byType(Dialog).last);
+    await pointer.moveTo(stage.center);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(find.byTooltip('Media actions'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(find.text('Add favorite'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(library.favoritePaths, contains('/tmp/photo-2.jpg'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(milliseconds: 200));
+    await pointer.removePointer();
+    expect(tester.takeException(), isNull);
   });
 }

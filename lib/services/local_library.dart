@@ -82,10 +82,14 @@ class LocalLibrary {
   Future<List<String>> readFavoritePaths() async {
     final values = (await _readSettings())['favoriteMediaPaths'];
     if (values == null) return [];
-    if (values is! List || values.any((value) => value is! String)) {
+    if (values is! List ||
+        values.any((value) => value is! String || value.trim().isEmpty)) {
       throw const FormatException('Favorite media settings are invalid.');
     }
-    return values.cast<String>();
+    return values
+        .cast<String>()
+        .map((path) => _normalizeFavoritePath(path))
+        .toList(growable: false);
   }
 
   Future<void> saveRoot(String root) => _updateSettings((settings) {
@@ -97,10 +101,18 @@ class LocalLibrary {
   });
 
   Future<void> saveFavoritePaths(Iterable<String> paths) {
-    final favorites = paths.toSet().toList()..sort();
+    final favorites = paths.map(_normalizeFavoritePath).toSet().toList()
+      ..sort();
     return _updateSettings((settings) {
       settings['favoriteMediaPaths'] = favorites;
     });
+  }
+
+  String _normalizeFavoritePath(String path) {
+    if (path.trim().isEmpty) {
+      throw const FormatException('Favorite media paths cannot be empty.');
+    }
+    return p.normalize(p.absolute(path));
   }
 
   Future<Map<String, dynamic>> readSemanticIndex() async {
@@ -141,9 +153,10 @@ class LocalLibrary {
       throw ArgumentError.value(pin, 'pin', 'PIN must contain 4 to 6 digits.');
     }
     final random = Random.secure();
-    final salt = List<int>.generate(16, (_) => random.nextInt(256))
-        .map((value) => value.toRadixString(16).padLeft(2, '0'))
-        .join();
+    final salt = List<int>.generate(
+      16,
+      (_) => random.nextInt(256),
+    ).map((value) => value.toRadixString(16).padLeft(2, '0')).join();
     await _updateSettings((settings) {
       settings
         ..['lockedPinSalt'] = salt
@@ -298,6 +311,7 @@ class LocalLibrary {
         assets.add(await MediaAsset.fromFile(entity, root: root));
       }
     }
+
     await visit(directory);
     assets.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
     return assets;
