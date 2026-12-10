@@ -2319,12 +2319,10 @@ class _CopyErrorButton extends StatefulWidget {
   const _CopyErrorButton({
     required this.message,
     required this.onCopy,
-    this.tooltip = 'Copy error',
   });
 
   final String message;
   final Future<bool> Function(String) onCopy;
-  final String tooltip;
 
   @override
   State<_CopyErrorButton> createState() => _CopyErrorButtonState();
@@ -2351,7 +2349,7 @@ class _CopyErrorButtonState extends State<_CopyErrorButton> {
 
   @override
   Widget build(BuildContext context) => IconButton(
-    tooltip: _copied ? 'Copied' : widget.tooltip,
+    tooltip: _copied ? 'Copied' : 'Copy error',
     visualDensity: VisualDensity.compact,
     padding: EdgeInsets.zero,
     constraints: const BoxConstraints.tightFor(width: 30, height: 30),
@@ -4695,12 +4693,11 @@ class _MediaViewerState extends State<_MediaViewer> {
                                 decoration: BoxDecoration(
                                   color: const Color(0x66000000),
                                   borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(
-                                    color: Colors.white54,
-                                    width: 1,
-                                  ),
                                 ),
-                                child: const _DropdownChevron(),
+                                child: const CustomPaint(
+                                  size: Size(24, 24),
+                                  painter: _MoreActionsIconPainter(),
+                                ),
                               ),
                               itemBuilder: (context) => [
                                 if (!widget.lockedMode)
@@ -5327,34 +5324,23 @@ class _PlayGlyphPainter extends CustomPainter {
   bool shouldRepaint(covariant _PlayGlyphPainter oldDelegate) => false;
 }
 
-class _DropdownChevron extends StatelessWidget {
-  const _DropdownChevron();
+class _MoreActionsIconPainter extends CustomPainter {
+  const _MoreActionsIconPainter();
 
-  @override
-  Widget build(BuildContext context) =>
-      CustomPaint(size: const Size(16, 10), painter: _DropdownChevronPainter());
-}
-
-class _DropdownChevronPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
-    final path = Path()
-      ..moveTo(size.width * 0.18, size.height * 0.28)
-      ..lineTo(size.width * 0.5, size.height * 0.7)
-      ..lineTo(size.width * 0.82, size.height * 0.28);
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = Colors.white
-        ..strokeWidth = 2
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round
-        ..style = PaintingStyle.stroke,
-    );
+    final paint = Paint()..color = Colors.white;
+    for (var index = 1; index <= 3; index++) {
+      canvas.drawCircle(
+        Offset(size.width / 2, size.height * index / 4),
+        2,
+        paint,
+      );
+    }
   }
 
   @override
-  bool shouldRepaint(covariant _DropdownChevronPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _MoreActionsIconPainter oldDelegate) => false;
 }
 
 class _ChatPanel extends StatelessWidget {

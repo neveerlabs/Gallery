@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -14,6 +15,7 @@ class LocalLibrary {
 
   final File _settingsFile;
   static const _maxItems = 20000;
+  Future<void> _settingsWriteQueue = Future<void>.value();
 
   static String _settingsPath() {
     final home = Platform.environment['HOME'];
@@ -49,6 +51,22 @@ class LocalLibrary {
     }
   }
 
+  Future<void> _updateSettings(
+    void Function(Map<String, dynamic>) update,
+  ) async {
+    final previousWrite = _settingsWriteQueue;
+    final nextWrite = Completer<void>();
+    _settingsWriteQueue = nextWrite.future;
+    try {
+      await previousWrite;
+      final settings = await _readSettings();
+      update(settings);
+      await _writeSettings(settings);
+    } finally {
+      nextWrite.complete();
+    }
+  }
+
   Future<String?> readRoot() async =>
       (await _readSettings())['mediaRoot'] as String?;
 
@@ -61,16 +79,28 @@ class LocalLibrary {
     return values.whereType<String>().toList(growable: true);
   }
 
-  Future<void> saveRoot(String root) async {
-    final settings = await _readSettings();
-    settings['mediaRoot'] = p.normalize(root);
-    await _writeSettings(settings);
+  Future<List<String>> readFavoritePaths() async {
+    final values = (await _readSettings())['favoriteMediaPaths'];
+    if (values == null) return [];
+    if (values is! List || values.any((value) => value is! String)) {
+      throw const FormatException('Favorite media settings are invalid.');
+    }
+    return values.cast<String>();
   }
 
-  Future<void> saveApiKeys(List<String> keys) async {
-    final settings = await _readSettings();
+  Future<void> saveRoot(String root) => _updateSettings((settings) {
+    settings['mediaRoot'] = p.normalize(root);
+  });
+
+  Future<void> saveApiKeys(List<String> keys) => _updateSettings((settings) {
     settings['geminiApiKeys'] = keys;
-    await _writeSettings(settings);
+  });
+
+  Future<void> saveFavoritePaths(Iterable<String> paths) {
+    final favorites = paths.toSet().toList()..sort();
+    return _updateSettings((settings) {
+      settings['favoriteMediaPaths'] = favorites;
+    });
   }
 
   Future<Map<String, dynamic>> readSemanticIndex() async {
@@ -114,11 +144,13 @@ class LocalLibrary {
     final salt = List<int>.generate(16, (_) => random.nextInt(256))
         .map((value) => value.toRadixString(16).padLeft(2, '0'))
         .join();
-    final settings = await _readSettings();
-    settings
-      ..['lockedPinSalt'] = salt
-      ..['lockedPinHash'] = sha256.convert(utf8.encode('$salt:$pin')).toString();
-    await _writeSettings(settings);
+    await _updateSettings((settings) {
+      settings
+        ..['lockedPinSalt'] = salt
+        ..['lockedPinHash'] = sha256
+            .convert(utf8.encode('$salt:$pin'))
+            .toString();
+    });
   }
 
   Future<bool> verifyLockedPin(String pin) async {

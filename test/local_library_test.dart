@@ -1103,6 +1103,30 @@ void main() {
     );
   });
 
+  test('persists favorite media paths alongside other settings', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-favorites-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final settingsPath = '${directory.path}/settings.json';
+    final library = LocalLibrary(settingsPath: settingsPath);
+    final favoritePaths = [
+      '${directory.path}/second.jpg',
+      '${directory.path}/first.png',
+      '${directory.path}/second.jpg',
+    ];
+
+    await library.saveRoot(directory.path);
+    await library.saveFavoritePaths(favoritePaths);
+
+    final reopened = LocalLibrary(settingsPath: settingsPath);
+    expect(await reopened.readFavoritePaths(), [
+      '${directory.path}/first.png',
+      '${directory.path}/second.jpg',
+    ]);
+    expect(await reopened.readRoot(), directory.path);
+  });
+
   test('stores only a salted hash for a locked-folder PIN', () async {
     final directory = await Directory.systemTemp.createTemp(
       'gallery-locked-pin-',
