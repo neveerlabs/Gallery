@@ -5,7 +5,8 @@ Gallery is a Linux desktop photo and video library built with Flutter. It helps 
 ## Features
 
 - Scan and monitor a library folder, then browse photos and videos with search, persistent favorites, and a continuous media grid.
-- Add, rename, and move media to the desktop Trash; preview photos and videos full-screen with zoom and playback controls.
+- Create library folders, move selected media between folders or into the Locked Folder, and rename or trash media.
+- Preview photos and videos full-screen with zoom and playback controls.
 - Use a collapsible navigation sidebar, a dedicated Locked Folder, and an error notification panel.
 - Optionally configure Gemini API keys for background media analysis, semantic chat and retrieval, and image generation.
 - Keep media, settings, chat history, and analysis data on the local machine. Locked Folder contents are excluded from AI analysis.

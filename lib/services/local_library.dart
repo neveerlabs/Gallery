@@ -193,17 +193,49 @@ class LocalLibrary {
     }
     final lockedDirectory = Directory(p.join(root, '.locked'));
     if (!await lockedDirectory.exists()) return const [];
-    await _secureLockedDirectory(lockedDirectory.path);
-    final assets = <MediaAsset>[];
-    await for (final entity in lockedDirectory.list(followLinks: false)) {
-      if (entity is! File ||
-          await FileSystemEntity.type(entity.path, followLinks: false) !=
-              FileSystemEntityType.file ||
-          MediaAsset.kindForPath(entity.path) == null) {
-        continue;
-      }
-      assets.add(await MediaAsset.fromFile(entity, root: root));
+    try {
+      await _secureLockedDirectory(lockedDirectory.path);
+    } on FileSystemException {
+      if (await lockedDirectory.exists()) rethrow;
+      return const [];
     }
+    final assets = <MediaAsset>[];
+    Future<void> visit(Directory directory) async {
+      if (assets.length >= _maxItems) return;
+      try {
+        await for (final entity in directory.list(followLinks: false)) {
+          if (assets.length >= _maxItems) break;
+          final type = await FileSystemEntity.type(
+            entity.path,
+            followLinks: false,
+          );
+          if (type == FileSystemEntityType.directory && entity is Directory) {
+            await visit(entity);
+            continue;
+          }
+          if (type != FileSystemEntityType.file ||
+              entity is! File ||
+              MediaAsset.kindForPath(entity.path) == null) {
+            continue;
+          }
+          try {
+            assets.add(await MediaAsset.fromFile(entity, root: root));
+          } on FileSystemException {
+            if (await FileSystemEntity.type(entity.path, followLinks: false) ==
+                FileSystemEntityType.file) {
+              rethrow;
+            }
+          }
+        }
+      } on FileSystemException {
+        if (await FileSystemEntity.type(directory.path, followLinks: false) ==
+            FileSystemEntityType.directory) {
+          rethrow;
+        }
+      }
+    }
+
+    await visit(lockedDirectory);
     assets.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
     return assets;
   }
@@ -295,20 +327,34 @@ class LocalLibrary {
     final assets = <MediaAsset>[];
     Future<void> visit(Directory current) async {
       if (assets.length >= _maxItems) return;
-      await for (final entity in current.list(followLinks: false)) {
-        if (assets.length >= _maxItems) break;
-        if (p.basename(entity.path).startsWith('.')) continue;
-        final type = await FileSystemEntity.type(
-          entity.path,
-          followLinks: false,
-        );
-        if (type == FileSystemEntityType.directory && entity is Directory) {
-          await visit(entity);
-          continue;
+      try {
+        await for (final entity in current.list(followLinks: false)) {
+          if (assets.length >= _maxItems) break;
+          if (p.basename(entity.path).startsWith('.')) continue;
+          final type = await FileSystemEntity.type(
+            entity.path,
+            followLinks: false,
+          );
+          if (type == FileSystemEntityType.directory && entity is Directory) {
+            await visit(entity);
+            continue;
+          }
+          if (type != FileSystemEntityType.file || entity is! File) continue;
+          if (MediaAsset.kindForPath(entity.path) == null) continue;
+          try {
+            assets.add(await MediaAsset.fromFile(entity, root: root));
+          } on FileSystemException {
+            if (await FileSystemEntity.type(entity.path, followLinks: false) ==
+                FileSystemEntityType.file) {
+              rethrow;
+            }
+          }
         }
-        if (type != FileSystemEntityType.file || entity is! File) continue;
-        if (MediaAsset.kindForPath(entity.path) == null) continue;
-        assets.add(await MediaAsset.fromFile(entity, root: root));
+      } on FileSystemException {
+        if (await FileSystemEntity.type(current.path, followLinks: false) ==
+            FileSystemEntityType.directory) {
+          rethrow;
+        }
       }
     }
 
@@ -317,16 +363,414 @@ class LocalLibrary {
     return assets;
   }
 
-  Stream<FileSystemEvent> watchRoot(String root) =>
-      Directory(root).watch(recursive: true);
+  Future<List<String>> listFolders(String root) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final rootDirectory = Directory(rootPath);
+    if (!await rootDirectory.exists()) {
+      throw FileSystemException(
+        'The selected media folder no longer exists.',
+        rootPath,
+      );
+    }
+    final folders = <String>{'Root folder'};
+    Future<void> visit(Directory current) async {
+      try {
+        await for (final entity in current.list(followLinks: false)) {
+          if (p.basename(entity.path).startsWith('.')) continue;
+          if (entity is! Directory ||
+              await FileSystemEntity.type(entity.path, followLinks: false) !=
+                  FileSystemEntityType.directory) {
+            continue;
+          }
+          folders.add(p.relative(entity.path, from: rootPath));
+          await visit(entity);
+        }
+      } on FileSystemException {
+        if (await FileSystemEntity.type(current.path, followLinks: false) ==
+            FileSystemEntityType.directory) {
+          rethrow;
+        }
+      }
+    }
+
+    await visit(rootDirectory);
+    final nestedFolders =
+        folders.where((folder) => folder != 'Root folder').toList()..sort();
+    return ['Root folder', ...nestedFolders];
+  }
+
+  static String? validateFolderName(String folderName) {
+    final name = folderName.trim();
+    if (name.isEmpty) return 'Enter a folder name';
+    if (name == '.' || name == '..') return 'Choose a different folder name';
+    if (name.startsWith('.')) return 'Folder names cannot start with a dot';
+    if (name.contains('/') || name.contains(r'\')) {
+      return 'Folder names cannot contain path separators';
+    }
+    if (name.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+      return 'Folder names cannot contain control characters';
+    }
+    return null;
+  }
+
+  Future<String> createFolder(
+    String root,
+    String folderName, {
+    String? parentPath,
+  }) async {
+    final validationError = validateFolderName(folderName);
+    if (validationError != null) throw FormatException(validationError);
+    final rootPath = p.normalize(p.absolute(root));
+    final destinationDirectory = p.normalize(
+      p.absolute(parentPath ?? rootPath),
+    );
+    final lockedPath = p.join(rootPath, '.locked');
+    if ((!p.equals(destinationDirectory, rootPath) &&
+            !p.isWithin(rootPath, destinationDirectory)) ||
+        p.equals(destinationDirectory, lockedPath) ||
+        p.isWithin(lockedPath, destinationDirectory)) {
+      throw FileSystemException(
+        'Folders can only be created in the selected library.',
+        destinationDirectory,
+      );
+    }
+    if (!await _isLibraryDirectory(rootPath, destinationDirectory)) {
+      throw FileSystemException(
+        'The destination folder no longer exists.',
+        destinationDirectory,
+      );
+    }
+    final destination = p.join(destinationDirectory, folderName.trim());
+    if (await FileSystemEntity.type(destination, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      throw FileSystemException(
+        'A file or folder with that name already exists.',
+        destination,
+      );
+    }
+    await Directory(destination).create();
+    return destination;
+  }
+
+  Future<String> renameFolder(
+    String root,
+    String folderPath,
+    String requestedName,
+  ) async {
+    final validationError = validateFolderName(requestedName);
+    if (validationError != null) throw FormatException(validationError);
+    final rootPath = p.normalize(p.absolute(root));
+    final sourcePath = p.normalize(p.absolute(folderPath));
+    if (!await _isManagedVisibleFolder(rootPath, sourcePath)) {
+      throw FileSystemException(
+        'The selected folder cannot be renamed.',
+        sourcePath,
+      );
+    }
+    final destination = p.join(p.dirname(sourcePath), requestedName.trim());
+    if (await FileSystemEntity.type(destination, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      throw FileSystemException(
+        'A file or folder with that name already exists.',
+        destination,
+      );
+    }
+    final renamed = await Directory(sourcePath).rename(destination);
+    return p.normalize(p.absolute(renamed.path));
+  }
+
+  Future<void> deleteFolder(String root, String folderPath) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final sourcePath = p.normalize(p.absolute(folderPath));
+    if (!await _isManagedVisibleFolder(rootPath, sourcePath)) {
+      throw FileSystemException(
+        'The selected folder cannot be deleted.',
+        sourcePath,
+      );
+    }
+    await Directory(sourcePath).delete(recursive: true);
+  }
+
+  Stream<FileSystemEvent> watchRoot(String root) {
+    final rootPath = p.normalize(p.absolute(root));
+    return _watchDirectoryTree(
+      Directory(rootPath),
+      shouldWatchPath: (path) {
+        if (p.equals(path, rootPath)) return true;
+        if (!p.isWithin(rootPath, path)) return false;
+        final relativePath = p.relative(path, from: rootPath);
+        return !p.split(relativePath).any((part) => part.startsWith('.'));
+      },
+    );
+  }
 
   Future<Stream<FileSystemEvent>> watchLocked(String root) async {
     final rootPath = p.normalize(p.absolute(root));
     final lockedDirectory = Directory(p.join(rootPath, '.locked'));
     await lockedDirectory.create(recursive: true);
     await _secureLockedDirectory(lockedDirectory.path);
-    // Watching the parent also detects deletion and recreation of `.locked`.
-    return Directory(rootPath).watch(recursive: true);
+    return _watchLockedDirectory(rootPath, lockedDirectory.path);
+  }
+
+  Stream<FileSystemEvent> _watchDirectoryTree(
+    Directory root, {
+    required bool Function(String path) shouldWatchPath,
+  }) {
+    final subscriptions = <String, StreamSubscription<FileSystemEvent>>{};
+    final attaching = <String, Future<void>>{};
+    var stopped = false;
+    late final StreamController<FileSystemEvent> controller;
+    late Future<void> Function(Directory directory) attachDirectory;
+    late Future<void> Function(String path) replaceDirectory;
+    late Future<void> Function(String path) synchronizeDirectory;
+
+    void reportError(Object error, StackTrace stackTrace) {
+      if (!stopped && !controller.isClosed) {
+        controller.addError(error, stackTrace);
+      }
+    }
+
+    Future<void> detachSubtree(String path) async {
+      final paths = subscriptions.keys
+          .where(
+            (candidate) =>
+                p.equals(candidate, path) || p.isWithin(path, candidate),
+          )
+          .toList(growable: false);
+      for (final watchedPath in paths) {
+        final subscription = subscriptions.remove(watchedPath);
+        if (subscription != null) await subscription.cancel();
+      }
+    }
+
+    Future<void> attachDirectoryContents(String path) async {
+      try {
+        final subscription = Directory(path)
+            .watch(recursive: false)
+            .listen(
+              (event) {
+                final changedPath = p.normalize(p.absolute(event.path));
+                if (stopped || !shouldWatchPath(changedPath)) return;
+                if (!controller.isClosed) controller.add(event);
+                if (event.isDirectory) {
+                  final addedOrMoved =
+                      (event.type &
+                          (FileSystemEvent.create | FileSystemEvent.move)) !=
+                      0;
+                  if (addedOrMoved) {
+                    unawaited(replaceDirectory(changedPath));
+                  } else if ((event.type & FileSystemEvent.delete) != 0) {
+                    unawaited(synchronizeDirectory(changedPath));
+                  }
+                }
+              },
+              onError: (Object error, StackTrace stackTrace) {
+                if (!stopped && !controller.isClosed) {
+                  controller.addError(error, stackTrace);
+                }
+              },
+            );
+        subscriptions[path] = subscription;
+
+        try {
+          await for (final entity in Directory(path).list(followLinks: false)) {
+            if (stopped) break;
+            if (entity is Directory) {
+              await attachDirectory(entity);
+            }
+          }
+        } on FileSystemException catch (error, stackTrace) {
+          if (!stopped &&
+              await FileSystemEntity.type(path, followLinks: false) ==
+                  FileSystemEntityType.directory) {
+            reportError(error, stackTrace);
+          }
+        }
+      } on FileSystemException catch (error, stackTrace) {
+        if (!stopped &&
+            await FileSystemEntity.type(path, followLinks: false) ==
+                FileSystemEntityType.directory) {
+          reportError(error, stackTrace);
+        }
+      } catch (error, stackTrace) {
+        reportError(error, stackTrace);
+      }
+    }
+
+    attachDirectory = (directory) {
+      final path = p.normalize(p.absolute(directory.path));
+      if (stopped ||
+          !shouldWatchPath(path) ||
+          subscriptions.containsKey(path)) {
+        return Future<void>.value();
+      }
+      final pending = attaching[path];
+      if (pending != null) return pending;
+      final completer = Completer<void>();
+      attaching[path] = completer.future;
+      unawaited(() async {
+        try {
+          await attachDirectoryContents(path);
+        } finally {
+          if (identical(attaching[path], completer.future)) {
+            attaching.remove(path);
+          }
+          completer.complete();
+        }
+      }());
+      return completer.future;
+    };
+
+    replaceDirectory = (path) async {
+      try {
+        if (!subscriptions.containsKey(path) && attaching[path] == null) {
+          await attachDirectory(Directory(path));
+          return;
+        }
+        final pending = attaching.entries
+            .where(
+              (entry) =>
+                  p.equals(entry.key, path) || p.isWithin(path, entry.key),
+            )
+            .map((entry) => entry.value)
+            .toList(growable: false);
+        if (pending.isNotEmpty) await Future.wait(pending);
+        await detachSubtree(path);
+        if (stopped ||
+            await FileSystemEntity.type(path, followLinks: false) !=
+                FileSystemEntityType.directory) {
+          return;
+        }
+        await attachDirectory(Directory(path));
+      } catch (error, stackTrace) {
+        reportError(error, stackTrace);
+      }
+    };
+
+    synchronizeDirectory = (path) async {
+      try {
+        final type = await FileSystemEntity.type(path, followLinks: false);
+        if (type == FileSystemEntityType.directory) {
+          await replaceDirectory(path);
+          return;
+        }
+        await detachSubtree(path);
+        if (await FileSystemEntity.type(path, followLinks: false) ==
+            FileSystemEntityType.directory) {
+          await replaceDirectory(path);
+        }
+      } catch (error, stackTrace) {
+        reportError(error, stackTrace);
+      }
+    };
+
+    controller = StreamController<FileSystemEvent>(
+      onListen: () => unawaited(attachDirectory(root)),
+      onCancel: () async {
+        stopped = true;
+        final activeSubscriptions = subscriptions.values.toList(
+          growable: false,
+        );
+        subscriptions.clear();
+        await Future.wait(
+          activeSubscriptions.map((subscription) {
+            return subscription.cancel();
+          }),
+        );
+      },
+    );
+    return controller.stream;
+  }
+
+  Stream<FileSystemEvent> _watchLockedDirectory(
+    String rootPath,
+    String lockedPath,
+  ) {
+    StreamSubscription<FileSystemEvent>? rootSubscription;
+    StreamSubscription<FileSystemEvent>? lockedSubscription;
+    var stopped = false;
+    var generation = 0;
+    late final StreamController<FileSystemEvent> controller;
+
+    void listenLockedTree() {
+      lockedSubscription =
+          _watchDirectoryTree(
+            Directory(lockedPath),
+            shouldWatchPath: (path) =>
+                p.equals(path, lockedPath) || p.isWithin(lockedPath, path),
+          ).listen(
+            (event) {
+              if (!stopped && !controller.isClosed) controller.add(event);
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              if (!stopped && !controller.isClosed) {
+                controller.addError(error, stackTrace);
+              }
+            },
+          );
+    }
+
+    Future<void> refreshLockedWatcher() async {
+      final currentGeneration = ++generation;
+      final previousSubscription = lockedSubscription;
+      lockedSubscription = null;
+      try {
+        await previousSubscription?.cancel();
+        if (stopped || currentGeneration != generation) return;
+        if (await FileSystemEntity.type(lockedPath, followLinks: false) !=
+            FileSystemEntityType.directory) {
+          return;
+        }
+        await _secureLockedDirectory(lockedPath);
+        if (stopped || currentGeneration != generation) return;
+        listenLockedTree();
+      } catch (error, stackTrace) {
+        if (!stopped && !controller.isClosed) {
+          controller.addError(error, stackTrace);
+        }
+      }
+    }
+
+    controller = StreamController<FileSystemEvent>(
+      onListen: () {
+        try {
+          rootSubscription = Directory(rootPath)
+              .watch(recursive: false)
+              .listen(
+                (event) {
+                  final changedPath = p.normalize(p.absolute(event.path));
+                  final boundaryChange =
+                      event.type &
+                      (FileSystemEvent.create |
+                          FileSystemEvent.delete |
+                          FileSystemEvent.move);
+                  if (!event.isDirectory ||
+                      boundaryChange == 0 ||
+                      !p.equals(changedPath, lockedPath)) {
+                    return;
+                  }
+                  if (!stopped && !controller.isClosed) controller.add(event);
+                  unawaited(refreshLockedWatcher());
+                },
+                onError: (Object error, StackTrace stackTrace) {
+                  if (!stopped && !controller.isClosed) {
+                    controller.addError(error, stackTrace);
+                  }
+                },
+              );
+          listenLockedTree();
+        } catch (error, stackTrace) {
+          controller.addError(error, stackTrace);
+        }
+      },
+      onCancel: () async {
+        stopped = true;
+        generation++;
+        await rootSubscription?.cancel();
+        await lockedSubscription?.cancel();
+      },
+    );
+    return controller.stream;
   }
 
   Future<List<MediaAsset>> importFiles(String root, List<String> paths) async {
@@ -403,6 +847,80 @@ class LocalLibrary {
     }
     final renamed = await File(asset.path).rename(destination);
     return MediaAsset.fromFile(renamed, root: root);
+  }
+
+  Future<MediaAsset> moveToFolder(
+    MediaAsset asset,
+    String root,
+    String destinationDirectory,
+  ) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final sourcePath = p.normalize(p.absolute(asset.path));
+    final destinationPath = p.normalize(p.absolute(destinationDirectory));
+    final lockedPath = p.join(rootPath, '.locked');
+    if (!p.isWithin(rootPath, sourcePath) ||
+        p.equals(sourcePath, lockedPath) ||
+        p.isWithin(lockedPath, sourcePath)) {
+      throw FileSystemException(
+        'Only files in the main library can be moved to another folder.',
+        sourcePath,
+      );
+    }
+    if ((!p.equals(destinationPath, rootPath) &&
+            !p.isWithin(rootPath, destinationPath)) ||
+        p.equals(destinationPath, lockedPath) ||
+        p.isWithin(lockedPath, destinationPath)) {
+      throw FileSystemException(
+        'The destination must be a folder in the main library.',
+        destinationPath,
+      );
+    }
+    if (await FileSystemEntity.type(sourcePath, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw FileSystemException(
+        'The media file no longer exists or is not a regular file.',
+        sourcePath,
+      );
+    }
+    if (!await _isLibraryDirectory(rootPath, destinationPath)) {
+      throw FileSystemException(
+        'The destination folder no longer exists.',
+        destinationPath,
+      );
+    }
+    if (p.equals(p.dirname(sourcePath), destinationPath)) return asset;
+
+    final destination = await _reserveUniqueFilePath(
+      destinationPath,
+      p.basename(sourcePath),
+    );
+    final source = File(sourcePath);
+    try {
+      final moved = await source.rename(destination);
+      return await MediaAsset.fromFile(moved, root: rootPath);
+    } on FileSystemException catch (error) {
+      if (error.osError?.errorCode != 18) {
+        await File(destination).delete();
+        rethrow;
+      }
+      try {
+        await source.copy(destination);
+        await source.delete();
+      } catch (moveError, stackTrace) {
+        try {
+          if (await File(destination).exists()) {
+            await File(destination).delete();
+          }
+        } catch (cleanupError) {
+          throw FileSystemException(
+            'The move failed and its incomplete destination could not be removed: $cleanupError',
+            destination,
+          );
+        }
+        Error.throwWithStackTrace(moveError, stackTrace);
+      }
+      return MediaAsset.fromFile(File(destination), root: rootPath);
+    }
   }
 
   Future<MediaAsset> renameFromAi(
@@ -692,9 +1210,50 @@ class LocalLibrary {
     throw StateError('Could not find a unique filename for $filename.');
   }
 
+  Future<String> _reserveUniqueFilePath(
+    String directory,
+    String filename,
+  ) async {
+    for (var index = 0; index < 100000; index++) {
+      final candidate = _uniquePath(directory, filename);
+      try {
+        await File(candidate).create(exclusive: true);
+        return candidate;
+      } on FileSystemException {
+        if (!_pathExists(candidate)) rethrow;
+      }
+    }
+    throw StateError('Could not find a unique filename for $filename.');
+  }
+
   bool _pathExists(String path) =>
       FileSystemEntity.typeSync(path, followLinks: false) !=
       FileSystemEntityType.notFound;
+
+  Future<bool> _isLibraryDirectory(String root, String directory) async {
+    if (!p.equals(root, directory) && !p.isWithin(root, directory)) {
+      return false;
+    }
+    if (!await Directory(root).exists()) return false;
+    if (p.equals(root, directory)) return true;
+    var current = root;
+    for (final part in p.split(p.relative(directory, from: root))) {
+      current = p.join(current, part);
+      if (await FileSystemEntity.type(current, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<bool> _isManagedVisibleFolder(String root, String path) async {
+    if (p.equals(root, path) || !await _isLibraryDirectory(root, path)) {
+      return false;
+    }
+    final relativePath = p.relative(path, from: root);
+    return !p.split(relativePath).any((part) => part.startsWith('.'));
+  }
 }
 
 String normalizedMediaName(String currentName, String requested) {

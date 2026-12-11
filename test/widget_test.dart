@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -43,6 +45,9 @@ class _EmptyChatStore extends ChatStore {
 
 class _SampleLibrary extends _EmptyLibrary {
   @override
+  Stream<FileSystemEvent> watchRoot(String root) => const Stream.empty();
+
+  @override
   Future<String?> readRoot() async => '/tmp';
 
   @override
@@ -56,6 +61,52 @@ class _SampleLibrary extends _EmptyLibrary {
         modifiedAt: DateTime.utc(2026, 12, 8),
       ),
   ];
+
+  @override
+  Future<List<String>> listFolders(String root) async => ['Root folder'];
+}
+
+class _FoldersLibrary extends _SampleLibrary {
+  final folders = <String>['Root folder', 'Empty'];
+
+  @override
+  Future<List<String>> listFolders(String root) async => List.of(folders);
+
+  @override
+  Future<String> createFolder(
+    String root,
+    String folderName, {
+    String? parentPath,
+  }) async {
+    final validationError = LocalLibrary.validateFolderName(folderName);
+    if (validationError != null) throw FormatException(validationError);
+    if (folders.contains(folderName)) {
+      throw FileSystemException('A folder with that name already exists.');
+    }
+    folders.add(folderName);
+    return '$root/$folderName';
+  }
+
+  @override
+  Future<String> renameFolder(
+    String root,
+    String folderPath,
+    String requestedName,
+  ) async {
+    final oldLabel = folderPath.substring(root.length + 1);
+    final validationError = LocalLibrary.validateFolderName(requestedName);
+    if (validationError != null) throw FormatException(validationError);
+    if (folders.contains(requestedName)) {
+      throw FileSystemException('A folder with that name already exists.');
+    }
+    folders[folders.indexOf(oldLabel)] = requestedName;
+    return '$root/$requestedName';
+  }
+
+  @override
+  Future<void> deleteFolder(String root, String folderPath) async {
+    folders.remove(folderPath.substring(root.length + 1));
+  }
 }
 
 class _FavoritesLibrary extends _SampleLibrary {
@@ -85,6 +136,10 @@ void main() {
     expect(find.text('Search library...'), findsOneWidget);
     expect(find.text('Your media, all in one place.'), findsOneWidget);
     expect(find.text('Choose media folder'), findsOneWidget);
+    expect(
+      Theme.of(tester.element(find.byType(GalleryHome))).brightness,
+      Brightness.dark,
+    );
 
     await tester.tap(find.text('Gemini'));
     await tester.pump();
@@ -169,6 +224,205 @@ void main() {
       tester.widget<AnimatedContainer>(sidebar.first).constraints?.maxWidth,
       196,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Folders Add creates a visible empty folder', (tester) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    final library = _FoldersLibrary();
+    await tester.pumpWidget(
+      GalleryApp(library: library, chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Folders').first);
+    await tester.pump();
+    expect(find.text('Empty'), findsOneWidget);
+    expect(find.text('0'), findsOneWidget);
+    final emptyFolderTile = find
+        .ancestor(of: find.text('Empty'), matching: find.byType(Material))
+        .first;
+    expect(
+      find.descendant(
+        of: emptyFolderTile,
+        matching: find.byIcon(Icons.photo_outlined),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Add').first);
+    await tester.pump();
+    final folderNameField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(folderNameField, 'New Folder');
+    await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('New Folder'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('folder grid supports selection, rename, and context delete', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(library: _FoldersLibrary(), chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Folders').first);
+    await tester.pump();
+    await tester.tap(find.text('Empty'));
+    await tester.pump();
+    expect(find.text('1 folder selected'), findsOneWidget);
+    expect(find.text('Favorite'), findsNothing);
+    expect(find.text('Send to Gemini Chat'), findsNothing);
+    final selectedFolderCard = find
+        .ancestor(of: find.text('Empty'), matching: find.byType(Material))
+        .first;
+    expect(
+      find.descendant(
+        of: selectedFolderCard,
+        matching: find.byIcon(Icons.check_rounded),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Rename').first);
+    await tester.pump();
+    final renameField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(renameField, 'Renamed');
+    await tester.tap(find.widgetWithText(FilledButton, 'Rename'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Renamed'), findsOneWidget);
+
+    await tester.tapAt(
+      tester.getCenter(find.text('Renamed')),
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Delete'), findsWidgets);
+    final folderDeleteMenuItem = find.byWidgetPredicate(
+      (widget) => widget is PopupMenuItem<String> && widget.value == 'delete',
+    );
+    expect(folderDeleteMenuItem, findsOneWidget);
+    await tester.tap(folderDeleteMenuItem);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('permanently deleted'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await tester.pumpAndSettle();
+    expect(find.text('Renamed'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('double-clicking a folder enters its media view', (tester) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(library: _FoldersLibrary(), chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Folders').first);
+    await tester.pump();
+    final folderPosition = tester.getCenter(find.text('Empty'));
+    final firstTap = await tester.startGesture(folderPosition);
+    await firstTap.up();
+    await tester.pump(const Duration(milliseconds: 50));
+    final secondTap = await tester.startGesture(folderPosition);
+    await secondTap.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.text('No media in this folder yet.'), findsOneWidget);
+    expect(find.text('1 folder selected'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('right-clicking a media tile shows its context actions', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(library: _SampleLibrary(), chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    final tile = find
+        .byWidgetPredicate(
+          (widget) => widget.runtimeType.toString() == '_MediaTile',
+        )
+        .first;
+    await tester.tapAt(tester.getCenter(tile), buttons: kSecondaryMouseButton);
+    await tester.pump();
+
+    expect(find.text('Favorite'), findsWidgets);
+    expect(find.text('Move'), findsWidgets);
+    expect(find.text('Send to Gemini Chat'), findsWidgets);
+    expect(find.text('Rename'), findsOneWidget);
+    expect(find.text('Move to Trash'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('selected media opens folder and Locked Folder destinations', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(library: _FoldersLibrary(), chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    final firstTile = find
+        .byWidgetPredicate(
+          (widget) => widget.runtimeType.toString() == '_MediaTile',
+        )
+        .first;
+    final hoverGesture = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await hoverGesture.moveTo(tester.getCenter(firstTile));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Select item').first);
+    await tester.pump();
+    await tester.tap(find.text('Move').first);
+    await tester.pump();
+
+    expect(find.text('Move media'), findsOneWidget);
+    expect(find.text('Root folder'), findsOneWidget);
+    expect(find.text('Empty'), findsOneWidget);
+    expect(find.text('Locked Folder'), findsOneWidget);
+    expect(
+      find.textContaining('excluded from AI analysis, search, and chat'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Cancel').last);
+    await tester.pump();
+    await hoverGesture.removePointer();
     expect(tester.takeException(), isNull);
   });
 

@@ -314,7 +314,8 @@ class ChatStore {
           changed = true;
         }
         if (!changed) continue;
-        final media = decoded['attachments'] is List &&
+        final media =
+            decoded['attachments'] is List &&
                 (decoded['attachments'] as List).isNotEmpty ||
             decoded.containsKey('generated');
         await transaction.update(

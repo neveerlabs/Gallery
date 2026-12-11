@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -329,6 +330,158 @@ void main() {
         expect(await source.exists(), isFalse);
       },
     );
+  });
+
+  group('Local library folders', () {
+    test(
+      'creates visible folders and rejects invalid or duplicate names',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'gallery-folders-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final library = LocalLibrary(
+          settingsPath: '${directory.path}/settings.json',
+        );
+
+        expect(
+          await library.createFolder(directory.path, '  Trips  '),
+          p.join(directory.path, 'Trips'),
+        );
+        for (final name in [
+          '',
+          '   ',
+          '.',
+          '..',
+          '.hidden',
+          'two/parts',
+          r'two\parts',
+          'line\nbreak',
+        ]) {
+          await expectLater(
+            library.createFolder(directory.path, name),
+            throwsFormatException,
+            reason: 'Rejected folder name: $name',
+          );
+        }
+        await expectLater(
+          library.createFolder(directory.path, 'Trips'),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        final lockedDirectory = Directory(p.join(directory.path, '.locked'))
+          ..createSync();
+        await Directory(p.join(directory.path, '.hidden')).create();
+        await Directory(p.join(directory.path, 'Trips', 'Nested')).create();
+        await expectLater(
+          library.createFolder(
+            directory.path,
+            'Private child',
+            parentPath: lockedDirectory.path,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(await library.listFolders(directory.path), [
+          'Root folder',
+          'Trips',
+          'Trips/Nested',
+        ]);
+      },
+    );
+
+    test('renames folders and recursively deletes nested contents', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-folder-management-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final oldFolder = Directory(p.join(directory.path, 'Old'))..createSync();
+      final nested = Directory(p.join(oldFolder.path, 'Nested'))..createSync();
+      final media = File(p.join(nested.path, 'photo.jpg'))
+        ..writeAsBytesSync([1, 2, 3]);
+      final library = LocalLibrary(
+        settingsPath: '${directory.path}/settings.json',
+      );
+
+      final renamedPath = await library.renameFolder(
+        directory.path,
+        oldFolder.path,
+        'New',
+      );
+      expect(renamedPath, p.join(directory.path, 'New'));
+      expect(
+        await File(p.join(renamedPath, 'Nested', 'photo.jpg')).exists(),
+        isTrue,
+      );
+      await expectLater(
+        library.renameFolder(directory.path, renamedPath, '..'),
+        throwsFormatException,
+      );
+      Directory(p.join(directory.path, 'Sibling')).createSync();
+      await expectLater(
+        library.renameFolder(directory.path, renamedPath, 'Sibling'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      await library.deleteFolder(directory.path, renamedPath);
+      expect(await Directory(renamedPath).exists(), isFalse);
+      expect(await media.exists(), isFalse);
+      await expectLater(
+        library.deleteFolder(directory.path, directory.path),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(await nested.exists(), isFalse);
+    });
+
+    test('moves media without overwriting destination filenames', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-move-folder-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final targetDirectory = Directory(p.join(directory.path, 'Trips'))
+        ..createSync();
+      final sourceFile = File(p.join(directory.path, 'photo.jpg'))
+        ..writeAsBytesSync([1, 2, 3]);
+      File(p.join(targetDirectory.path, 'photo.jpg')).writeAsBytesSync([4]);
+      final asset = await MediaAsset.fromFile(sourceFile, root: directory.path);
+      final library = LocalLibrary(
+        settingsPath: '${directory.path}/settings.json',
+      );
+
+      final moved = await library.moveToFolder(
+        asset,
+        directory.path,
+        targetDirectory.path,
+      );
+
+      expect(moved.name, 'photo (1).jpg');
+      expect(await File(moved.path).readAsBytes(), [1, 2, 3]);
+      expect(
+        await File(p.join(targetDirectory.path, 'photo.jpg')).readAsBytes(),
+        [4],
+      );
+      expect(await sourceFile.exists(), isFalse);
+    });
+
+    test('refuses to move main-library media into Locked Folder', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-move-private-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final sourceFile = File(p.join(directory.path, 'photo.jpg'))
+        ..writeAsBytesSync([1]);
+      final lockedDirectory = Directory(p.join(directory.path, '.locked'))
+        ..createSync();
+      final asset = await MediaAsset.fromFile(sourceFile, root: directory.path);
+      final library = LocalLibrary(
+        settingsPath: '${directory.path}/settings.json',
+      );
+
+      await expectLater(
+        library.moveToFolder(asset, directory.path, lockedDirectory.path),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(await sourceFile.exists(), isTrue);
+    });
   });
 
   group('Gemini requests', () {
@@ -1047,6 +1200,124 @@ void main() {
     ).scan(directory.path);
 
     expect(assets.map((asset) => asset.path), [visible.path]);
+  });
+
+  test('watches media changes in nested library folders', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-watch-nested-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final nested = Directory('${directory.path}/nested/deeper')
+      ..createSync(recursive: true);
+    final locked = Directory('${directory.path}/.locked/nested')
+      ..createSync(recursive: true);
+    final mediaFile = File('${nested.path}/photo.jpg');
+    final lockedFile = File('${locked.path}/private.jpg');
+    final event = Completer<FileSystemEvent>();
+    final lockedEvents = <FileSystemEvent>[];
+    final subscription =
+        LocalLibrary(settingsPath: '${directory.path}/settings.json')
+            .watchRoot(directory.path)
+            .listen((change) {
+              if (change.path == mediaFile.path && !event.isCompleted) {
+                event.complete(change);
+              }
+              if (change.path == lockedFile.path) lockedEvents.add(change);
+            });
+    addTearDown(subscription.cancel);
+
+    await lockedFile.writeAsBytes([1]);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(lockedEvents, isEmpty);
+    await mediaFile.writeAsBytes([1]);
+
+    expect(
+      (await event.future.timeout(const Duration(seconds: 3))).path,
+      mediaFile.path,
+    );
+  });
+
+  test(
+    'starts watching nested folders created after the root watcher',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-watch-new-folder-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final newParent = Directory('${directory.path}/new');
+      final nested = Directory('${newParent.path}/nested');
+      final mediaFile = File('${nested.path}/photo.jpg');
+      final parentEvent = Completer<FileSystemEvent>();
+      final directoryEvent = Completer<FileSystemEvent>();
+      final fileEvent = Completer<FileSystemEvent>();
+      final subscription =
+          LocalLibrary(settingsPath: '${directory.path}/settings.json')
+              .watchRoot(directory.path)
+              .listen((change) {
+                if (change.path == newParent.path && !parentEvent.isCompleted) {
+                  parentEvent.complete(change);
+                }
+                if (change.path == nested.path && !directoryEvent.isCompleted) {
+                  directoryEvent.complete(change);
+                }
+                if (change.path == mediaFile.path && !fileEvent.isCompleted) {
+                  fileEvent.complete(change);
+                }
+              });
+      addTearDown(subscription.cancel);
+
+      await newParent.create();
+      await parentEvent.future.timeout(const Duration(seconds: 3));
+      await nested.create();
+      await directoryEvent.future.timeout(const Duration(seconds: 3));
+      await mediaFile.writeAsBytes([1]);
+
+      expect(
+        (await fileEvent.future.timeout(const Duration(seconds: 3))).path,
+        mediaFile.path,
+      );
+    },
+  );
+
+  test('watches and lists nested Locked Folder media only', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'gallery-watch-locked-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final nested = Directory('${directory.path}/.locked/nested')
+      ..createSync(recursive: true);
+    final library = LocalLibrary(
+      settingsPath: '${directory.path}/settings.json',
+    );
+    final mediaFile = File('${nested.path}/private.jpg');
+    final event = Completer<FileSystemEvent>();
+    final outsideEvents = <FileSystemEvent>[];
+    final events = await library.watchLocked(directory.path);
+    final subscription = events.listen((change) {
+      if (change.path == mediaFile.path && !event.isCompleted) {
+        event.complete(change);
+      } else {
+        outsideEvents.add(change);
+      }
+    });
+    addTearDown(subscription.cancel);
+
+    await File('${directory.path}/visible.jpg').writeAsBytes([1]);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(outsideEvents, isEmpty);
+    await mediaFile.writeAsBytes([1]);
+
+    expect(
+      (await event.future.timeout(const Duration(seconds: 3))).path,
+      mediaFile.path,
+    );
+    expect(
+      (await library.listLocked(
+        directory.path,
+        unlocked: true,
+      )).map((asset) => asset.path),
+      [mediaFile.path],
+    );
   });
 
   test('moves media into and restores it from the locked directory', () async {
