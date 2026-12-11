@@ -484,6 +484,215 @@ void main() {
     });
   });
 
+  group('Local Trash', () {
+    test('lists only supported media and managed folders', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-trash-list-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final trashRoot = Directory(p.join(directory.path, 'Trash'));
+      final files = Directory(p.join(trashRoot.path, 'files'))
+        ..createSync(recursive: true);
+      final info = Directory(p.join(trashRoot.path, 'info'))..createSync();
+      final root = p.join(directory.path, 'Library');
+      Directory(root).createSync();
+
+      final folder = Directory(p.join(files.path, 'Vacation'))..createSync();
+      File(p.join(folder.path, 'photo.jpg')).writeAsBytesSync([1]);
+      File(p.join(folder.path, 'notes.txt')).writeAsStringSync('not media');
+      Directory(p.join(folder.path, '.locked')).createSync();
+      File(p.join(folder.path, '.locked', 'private.jpg')).writeAsBytesSync([2]);
+      final generated = Directory(p.join(files.path, 'Generated'))
+        ..createSync();
+      File(p.join(generated.path, 'output.png')).writeAsBytesSync([3]);
+      File(p.join(files.path, 'single.mp4')).writeAsBytesSync([5]);
+      File(p.join(files.path, 'unrelated.txt')).writeAsStringSync('ignore');
+      File(p.join(files.path, 'external.jpg')).writeAsBytesSync([4]);
+
+      Future<void> writeTrashInfo(String name, String originalPath) async {
+        final encodedPath = Uri.encodeComponent(originalPath)
+            .replaceAll('%2F', '/');
+        await File(p.join(info.path, '$name.trashinfo')).writeAsString(
+          '[Trash Info]\nPath=$encodedPath\nDeletionDate=2026-12-11T00:00:00\n',
+        );
+      }
+
+      await writeTrashInfo('Vacation', p.join(root, 'Vacation'));
+      await writeTrashInfo('Generated', p.join(root, 'Generated'));
+      await writeTrashInfo('single.mp4', p.join(root, 'single.mp4'));
+      await writeTrashInfo('unrelated.txt', p.join(root, 'unrelated.txt'));
+      await writeTrashInfo(
+        'external.jpg',
+        p.join(directory.path, 'external.jpg'),
+      );
+
+      final library = LocalLibrary(
+        settingsPath: p.join(directory.path, 'settings.json'),
+        trashRoot: trashRoot.path,
+      );
+      final entries = await library.listTrash(root);
+
+      expect(entries.map((entry) => entry.name), [
+        'Generated',
+        'single.mp4',
+        'Vacation',
+      ]);
+      final generatedEntry = entries.first;
+      expect(generatedEntry.media, hasLength(1));
+      expect(generatedEntry.media.single.asset.kind, MediaKind.generated);
+      final singleFileEntry = entries[1];
+      expect(singleFileEntry.isDirectory, isFalse);
+      expect(singleFileEntry.media.single.asset.kind, MediaKind.video);
+      final vacationEntry = entries.last;
+      expect(vacationEntry.isDirectory, isTrue);
+      expect(vacationEntry.media.map((item) => item.asset.name), ['photo.jpg']);
+      expect(vacationEntry.originalMediaPaths, [
+        p.join(root, 'Vacation', 'photo.jpg'),
+      ]);
+    });
+
+    test('restores folders to a collision-safe original location', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-trash-restore-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final trashRoot = Directory(p.join(directory.path, 'Trash'));
+      final files = Directory(p.join(trashRoot.path, 'files'))
+        ..createSync(recursive: true);
+      final info = Directory(p.join(trashRoot.path, 'info'))..createSync();
+      final root = Directory(p.join(directory.path, 'Library'))..createSync();
+      final originalFolder = Directory(p.join(root.path, 'Album'))
+        ..createSync();
+      File(p.join(originalFolder.path, 'existing.jpg')).writeAsBytesSync([9]);
+      final trashedFolder = Directory(p.join(files.path, 'Album'))
+        ..createSync();
+      File(p.join(trashedFolder.path, 'photo.jpg')).writeAsBytesSync([1, 2]);
+      final originalPath = p.join(root.path, 'Album');
+      final encodedPath = Uri.encodeComponent(originalPath)
+          .replaceAll('%2F', '/');
+      final infoFile = File(p.join(info.path, 'Album.trashinfo'))
+        ..writeAsStringSync(
+          '[Trash Info]\nPath=$encodedPath\nDeletionDate=2026-12-11T00:00:00\n',
+        );
+      final library = LocalLibrary(
+        settingsPath: p.join(directory.path, 'settings.json'),
+        trashRoot: trashRoot.path,
+      );
+      final entry = (await library.listTrash(root.path)).single;
+
+      await library.restoreTrashEntry(entry, root.path);
+
+      final restoredFolder = Directory(p.join(root.path, 'Album (1)'));
+      expect(
+        await File(p.join(restoredFolder.path, 'photo.jpg')).readAsBytes(),
+        [1, 2],
+      );
+      expect(
+        await File(p.join(originalFolder.path, 'existing.jpg')).exists(),
+        isTrue,
+      );
+      expect(await trashedFolder.exists(), isFalse);
+      expect(await infoFile.exists(), isFalse);
+    });
+
+    test('restores locked media only through the explicit locked flow', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-trash-locked-restore-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final trashRoot = Directory(p.join(directory.path, 'Trash'));
+      final files = Directory(p.join(trashRoot.path, 'files'))
+        ..createSync(recursive: true);
+      final info = Directory(p.join(trashRoot.path, 'info'))..createSync();
+      final root = Directory(p.join(directory.path, 'Library'))..createSync();
+      final trashedMedia = File(p.join(files.path, 'secret.jpg'))
+        ..writeAsBytesSync([1, 2, 3]);
+      final originalPath = p.join(root.path, '.locked', 'secret.jpg');
+      final encodedPath = Uri.encodeComponent(originalPath)
+          .replaceAll('%2F', '/');
+      final infoFile = File(p.join(info.path, 'secret.jpg.trashinfo'))
+        ..writeAsStringSync(
+          '[Trash Info]\nPath=$encodedPath\nDeletionDate=2026-12-11T00:00:00\n',
+        );
+      final library = LocalLibrary(
+        settingsPath: p.join(directory.path, 'settings.json'),
+        trashRoot: trashRoot.path,
+      );
+
+      expect(await library.listTrash(root.path), isEmpty);
+      final entries = await library.listTrash(root.path, includeLocked: true);
+      expect(entries, hasLength(1));
+      final restoredPath = await library.restoreTrashEntry(
+        entries.single,
+        root.path,
+        allowLocked: true,
+      );
+
+      expect(restoredPath, originalPath);
+      expect(await File(originalPath).readAsBytes(), [1, 2, 3]);
+      expect(await trashedMedia.exists(), isFalse);
+      expect(await infoFile.exists(), isFalse);
+      expect(await library.listTrash(root.path), isEmpty);
+    });
+
+    test('undo folder creation only deletes an empty managed folder', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-empty-folder-undo-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final root = Directory(p.join(directory.path, 'Library'))..createSync();
+      final empty = Directory(p.join(root.path, 'Empty'))..createSync();
+      final nonEmpty = Directory(p.join(root.path, 'Non-empty'))..createSync();
+      File(p.join(nonEmpty.path, 'photo.jpg')).writeAsBytesSync([1]);
+      final library = LocalLibrary(
+        settingsPath: p.join(directory.path, 'settings.json'),
+      );
+
+      await library.deleteEmptyFolder(root.path, empty.path);
+
+      expect(await empty.exists(), isFalse);
+      await expectLater(
+        library.deleteEmptyFolder(root.path, nonEmpty.path),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(await nonEmpty.exists(), isTrue);
+    });
+
+    test('permanently deletes a trashed folder and its metadata', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-trash-delete-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final trashRoot = Directory(p.join(directory.path, 'Trash'));
+      final files = Directory(p.join(trashRoot.path, 'files'))
+        ..createSync(recursive: true);
+      final info = Directory(p.join(trashRoot.path, 'info'))..createSync();
+      final root = Directory(p.join(directory.path, 'Library'))..createSync();
+      final trashedFolder = Directory(p.join(files.path, 'Album'))
+        ..createSync();
+      Directory(p.join(trashedFolder.path, 'Nested')).createSync();
+      File(p.join(trashedFolder.path, 'Nested', 'photo.jpg'))
+          .writeAsBytesSync([1]);
+      final originalPath = p.join(root.path, 'Album');
+      final encodedPath = Uri.encodeComponent(originalPath)
+          .replaceAll('%2F', '/');
+      final infoFile = File(p.join(info.path, 'Album.trashinfo'))
+        ..writeAsStringSync(
+          '[Trash Info]\nPath=$encodedPath\nDeletionDate=2026-12-11T00:00:00\n',
+        );
+      final library = LocalLibrary(
+        settingsPath: p.join(directory.path, 'settings.json'),
+        trashRoot: trashRoot.path,
+      );
+      final entry = (await library.listTrash(root.path)).single;
+
+      await library.deleteTrashEntry(entry, root.path);
+
+      expect(await trashedFolder.exists(), isFalse);
+      expect(await infoFile.exists(), isFalse);
+    });
+  });
+
   group('Gemini requests', () {
     test('classifies errors that should rotate to another API key', () {
       expect(GeminiService.shouldTryNextKey(401), isTrue);
@@ -1346,6 +1555,35 @@ void main() {
     expect(restored.path, '${directory.path}/photo (1).jpg');
     expect(await File(restored.path).readAsBytes(), [1]);
     expect(await File(source.path).readAsBytes(), [2]);
+  });
+
+  test('rejects Locked Folder symlinks and non-directory paths', () async {
+    for (final useSymlink in [false, true]) {
+      final directory = await Directory.systemTemp.createTemp(
+        'gallery-locked-invalid-path-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final lockedPath = p.join(directory.path, '.locked');
+      if (useSymlink) {
+        final outside = Directory(p.join(directory.path, 'outside'))
+          ..createSync();
+        await Link(lockedPath).create(outside.path);
+      } else {
+        File(lockedPath).writeAsStringSync('not a folder');
+      }
+      final source = File(p.join(directory.path, 'photo.jpg'))
+        ..writeAsBytesSync([1]);
+      final library = LocalLibrary(
+        settingsPath: p.join(directory.path, 'settings.json'),
+      );
+      final asset = await MediaAsset.fromFile(source, root: directory.path);
+
+      await expectLater(
+        library.moveToLocked(asset, directory.path),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(await source.exists(), isTrue);
+    }
   });
 
   test('keeps duplicate filenames distinct in the locked directory', () async {

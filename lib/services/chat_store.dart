@@ -282,6 +282,51 @@ class ChatStore {
     });
   }
 
+  Future<Map<String, String>> captureMediaReferences(
+    Iterable<String> paths,
+  ) async {
+    final selectedPaths = paths.toSet();
+    if (selectedPaths.isEmpty) return const {};
+    final rows = await (await _database).query(
+      'messages',
+      columns: ['id', 'media'],
+      where: 'media IS NOT NULL',
+    );
+    final snapshot = <String, String>{};
+    for (final row in rows) {
+      final messageId = row['id'];
+      final rawMedia = row['media'];
+      if (messageId is! String || rawMedia is! String) continue;
+      final decoded = jsonDecode(rawMedia);
+      if (decoded is! Map<String, dynamic>) continue;
+      final attachments = decoded['attachments'];
+      final hasAttachment =
+          attachments is List &&
+          attachments.any((path) => selectedPaths.contains(path));
+      final generated = decoded['generated'];
+      final hasGenerated =
+          generated is Map<String, dynamic> &&
+          selectedPaths.contains(generated['path']);
+      if (hasAttachment || hasGenerated) snapshot[messageId] = rawMedia;
+    }
+    return snapshot;
+  }
+
+  Future<void> restoreMediaReferences(Map<String, String> snapshot) async {
+    if (snapshot.isEmpty) return;
+    final database = await _database;
+    await database.transaction((transaction) async {
+      for (final entry in snapshot.entries) {
+        await transaction.update(
+          'messages',
+          {'media': entry.value},
+          where: 'id = ?',
+          whereArgs: [entry.key],
+        );
+      }
+    });
+  }
+
   Future<void> removeMediaReferences(Iterable<String> paths) async {
     final removedPaths = paths.toSet();
     if (removedPaths.isEmpty) return;

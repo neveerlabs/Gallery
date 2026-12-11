@@ -66,6 +66,11 @@ class _SampleLibrary extends _EmptyLibrary {
   Future<List<String>> listFolders(String root) async => ['Root folder'];
 }
 
+class _FailingInitLibrary extends _EmptyLibrary {
+  @override
+  Future<String?> readRoot() async => throw StateError('test initialization');
+}
+
 class _FoldersLibrary extends _SampleLibrary {
   final folders = <String>['Root folder', 'Empty'];
 
@@ -109,6 +114,38 @@ class _FoldersLibrary extends _SampleLibrary {
   }
 }
 
+class _TrashLibrary extends _SampleLibrary {
+  _TrashLibrary(List<TrashEntry> initialEntries)
+    : entries = List.of(initialEntries);
+
+  final List<TrashEntry> entries;
+  final restored = <TrashEntry>[];
+  final deleted = <TrashEntry>[];
+
+  @override
+  Future<List<TrashEntry>> listTrash(
+    String root, {
+    bool includeLocked = false,
+  }) async => List.of(entries);
+
+  @override
+  Future<String> restoreTrashEntry(
+    TrashEntry entry,
+    String root, {
+    bool allowLocked = false,
+  }) async {
+    restored.add(entry);
+    entries.removeWhere((item) => item.path == entry.path);
+    return entry.originalPath;
+  }
+
+  @override
+  Future<void> deleteTrashEntry(TrashEntry entry, String root) async {
+    deleted.add(entry);
+    entries.removeWhere((item) => item.path == entry.path);
+  }
+}
+
 class _FavoritesLibrary extends _SampleLibrary {
   final favoritePaths = <String>{};
 
@@ -124,6 +161,34 @@ class _FavoritesLibrary extends _SampleLibrary {
 }
 
 void main() {
+  testWidgets('error notification clear action shows a delete icon', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      GalleryApp(
+        library: _FailingInitLibrary(),
+        chatStore: _EmptyChatStore(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('Error notifications'));
+    await tester.pump();
+
+    expect(find.text('Error notifications'), findsOneWidget);
+    expect(find.byTooltip('Clear all'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byTooltip('Clear all'),
+        matching: find.byIcon(Icons.delete_outline_rounded),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Gallery opens with a local media folder prompt', (tester) async {
     tester.view.physicalSize = const Size(1440, 960);
     tester.view.devicePixelRatio = 1;
@@ -316,17 +381,20 @@ void main() {
       tester.getCenter(find.text('Renamed')),
       buttons: kSecondaryMouseButton,
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('Delete'), findsWidgets);
     final folderDeleteMenuItem = find.byWidgetPredicate(
       (widget) => widget is PopupMenuItem<String> && widget.value == 'delete',
     );
     expect(folderDeleteMenuItem, findsOneWidget);
     await tester.tap(folderDeleteMenuItem);
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     expect(find.textContaining('permanently deleted'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('Renamed'), findsNothing);
     expect(tester.takeException(), isNull);
   });
@@ -382,6 +450,114 @@ void main() {
     expect(find.text('Send to Gemini Chat'), findsWidgets);
     expect(find.text('Rename'), findsOneWidget);
     expect(find.text('Move to Trash'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Trash selection offers only permanent delete and restore', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    final entries = [
+      TrashEntry(
+        path: '/tmp/gallery-trash/files/Album',
+        infoPath: '/tmp/gallery-trash/info/Album.trashinfo',
+        originalPath: '/tmp/gallery-library/Album',
+        isDirectory: true,
+        media: const [],
+      ),
+      TrashEntry(
+        path: '/tmp/gallery-trash/files/Old',
+        infoPath: '/tmp/gallery-trash/info/Old.trashinfo',
+        originalPath: '/tmp/gallery-library/Old',
+        isDirectory: true,
+        media: const [],
+      ),
+    ];
+    final library = _TrashLibrary(entries);
+    await tester.pumpWidget(
+      GalleryApp(library: library, chatStore: _EmptyChatStore()),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.text('Trash').first);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Album'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byTooltip('Refresh Trash'),
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is CustomPaint &&
+              widget.painter.runtimeType.toString() == '_RefreshArrowPainter',
+        ),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(find.text('2 selected'), findsOneWidget);
+    await tester.tap(find.text('Select all / Clear'));
+    await tester.pump();
+    expect(find.text('2 selected'), findsNothing);
+
+    await tester.tap(find.text('Album'));
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(find.text('Select all / Clear'), findsOneWidget);
+    expect(find.text('Delete'), findsOneWidget);
+    expect(find.text('Restore'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.widgetWithText(TextButton, 'Delete'),
+        matching: find.byIcon(Icons.delete_outline_rounded),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.restore_rounded), findsOneWidget);
+    expect(find.text('Favorite'), findsNothing);
+    expect(find.text('Move'), findsNothing);
+    expect(find.text('Send to Gemini Chat'), findsNothing);
+
+    await tester.tap(find.text('Restore'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pump();
+    expect(library.restored, hasLength(1));
+    expect(find.text('Restored to original location'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+
+    await tester.tap(find.text('Old'));
+    await tester.pump();
+    await tester.tap(find.text('Delete'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.textContaining('permanently deleted'), findsOneWidget);
+    await tester.tap(find.text('Delete permanently'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(library.deleted, hasLength(1));
+    expect(find.text('Permanently deleted'), findsOneWidget);
+    expect(find.text('Old'), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text('Trash is empty'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.widgetWithText(TextButton, 'Refresh'),
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is CustomPaint &&
+              widget.painter.runtimeType.toString() == '_RefreshArrowPainter',
+        ),
+      ),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -589,6 +765,13 @@ void main() {
       library.favoritePaths,
       containsAll(['/tmp/photo-0.jpg', '/tmp/photo-1.jpg']),
     );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(library.favoritePaths, contains('/tmp/photo-0.jpg'));
+    expect(library.favoritePaths, isNot(contains('/tmp/photo-1.jpg')));
 
     await tester.tap(find.byTooltip('Clear selection'));
     await tester.pump();
@@ -606,6 +789,11 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(library.favoritePaths, contains('/tmp/photo-2.jpg'));
+    expect(find.text('Undo'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(library.favoritePaths, isNot(contains('/tmp/photo-2.jpg')));
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump(const Duration(milliseconds: 200));
     await pointer.removePointer();

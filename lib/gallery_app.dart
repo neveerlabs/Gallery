@@ -102,6 +102,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
   Future<void> _favoritesSaveQueue = Future<void>.value();
   final _selectedPaths = <String>{};
   final _selectedFolders = <String>{};
+  final List<_UndoAction> _undoStack = [];
   final _messages = <_ChatMessage>[];
   final _errorNotifications = <_ErrorNotification>[];
   int _unreadErrorCount = 0;
@@ -112,17 +113,21 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
   String? _root;
   MediaAsset? _chatContext;
   List<MediaAsset> _assets = [];
+  List<TrashEntry> _trashEntries = [];
   List<String> _knownFolders = ['Root folder'];
   bool _loading = true;
   bool _scanning = false;
   bool _movingMedia = false;
   bool _scanQueued = false;
+  bool _trashLoading = false;
+  int _trashLoadGeneration = 0;
   bool _chatOpen = false;
   bool _pickingFiles = false;
   bool _draggingSupportedFiles = false;
   String? _toastMessage;
   String? _toastCopyText;
   bool _toastIsError = false;
+  VoidCallback? _toastUndoAction;
   bool _lockedPinConfigured = false;
   bool _lockedUnlocked = false;
   bool _lockedWindowUnfocused = false;
@@ -144,6 +149,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
   List<MediaAsset> _lockedAssets = [];
   Timer? _lockedIdleTimer;
   Timer? _toastTimer;
+  OverlayEntry? _toastOverlayEntry;
   bool _lockedViewerOpen = false;
   StreamSubscription<FileSystemEvent>? _folderWatcher;
   StreamSubscription<FileSystemEvent>? _lockedFolderWatcher;
@@ -171,6 +177,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
     _lockedIdleTimer?.cancel();
     _toastTimer?.cancel();
+    _removeToastOverlay();
     _folderWatcher?.cancel();
     _lockedFolderWatcher?.cancel();
     _folderDebounce?.cancel();
@@ -275,7 +282,47 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
 
   bool _handleGlobalKeyEvent(KeyEvent event) {
     _refreshLockedIdleTimer();
+    if (event is! KeyDownEvent || _isTextInputFocused) return false;
+    final hasPrimaryModifier =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    if (hasPrimaryModifier &&
+        _section == _GallerySection.trash &&
+        event.logicalKey == LogicalKeyboardKey.keyA) {
+      _toggleSelectAllTrash();
+      return true;
+    }
+    if (hasPrimaryModifier &&
+        _section != _GallerySection.trash &&
+        event.logicalKey == LogicalKeyboardKey.keyZ &&
+        _undoStack.isNotEmpty) {
+      unawaited(_undoLatest());
+      return true;
+    }
     return false;
+  }
+
+  bool get _isTextInputFocused {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    return focusContext != null &&
+        (focusContext.widget is EditableText ||
+            focusContext.findAncestorWidgetOfExactType<EditableText>() != null);
+  }
+
+  void _toggleSelectAllTrash() {
+    if (_trashEntries.isEmpty) return;
+    final paths = _trashEntries.map((entry) => entry.selectionKey).toSet();
+    setState(() {
+      if (_selectedPaths.length == paths.length &&
+          _selectedPaths.containsAll(paths)) {
+        _selectedPaths.clear();
+      } else {
+        _selectedFolders.clear();
+        _selectedPaths
+          ..clear()
+          ..addAll(paths);
+      }
+    });
   }
 
   void _refreshLockedIdleTimer() {
@@ -464,6 +511,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
             _GallerySection.videos => asset.kind == MediaKind.video,
             _GallerySection.generated => asset.kind == MediaKind.generated,
             _GallerySection.folders => true,
+            _GallerySection.trash => false,
             _GallerySection.locked => false,
           };
           final queryMatches =
@@ -771,6 +819,38 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     }
   }
 
+  Future<bool> _refreshTrash() async {
+    final root = _root;
+    if (!mounted || root == null) return false;
+    final generation = ++_trashLoadGeneration;
+    setState(() => _trashLoading = true);
+    try {
+      final entries = await _library.listTrash(root);
+      if (!mounted || generation != _trashLoadGeneration || _root != root) {
+        return false;
+      }
+      setState(() {
+        _trashEntries = entries;
+        if (_section == _GallerySection.trash) {
+          final currentKeys = entries
+              .map((entry) => entry.selectionKey)
+              .toSet();
+          _selectedPaths.removeWhere((path) => !currentKeys.contains(path));
+        }
+      });
+      return true;
+    } catch (error) {
+      if (mounted && generation == _trashLoadGeneration) {
+        _showError('Could not load Trash: $error');
+      }
+      return false;
+    } finally {
+      if (mounted && generation == _trashLoadGeneration) {
+        setState(() => _trashLoading = false);
+      }
+    }
+  }
+
   Future<void> _addMedia() async {
     final root = _root;
     if (root == null) {
@@ -875,6 +955,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
   }
 
   void _handleDroppedFiles(List<String> paths) {
+    if (_section == _GallerySection.trash) return;
     if (_section == _GallerySection.locked && !_lockedUnlocked) {
       _showMessage('Unlock the Locked Folder before adding files.');
       return;
@@ -1225,12 +1306,24 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     });
   }
 
+  void _toggleTrashSelection(TrashEntry entry) {
+    setState(() {
+      _selectedFolders.clear();
+      if (!_selectedPaths.add(entry.selectionKey)) {
+        _selectedPaths.remove(entry.selectionKey);
+      }
+    });
+  }
+
   void _clearSelection() {
     if (_selectedPaths.isNotEmpty) setState(_selectedPaths.clear);
   }
 
   Future<void> _toggleSelectedFavorites() async {
     final selectedFavorites = _selectedPaths.map(_normalizePath).toSet();
+    final previousStates = {
+      for (final path in selectedFavorites) path: _favorites.contains(path),
+    };
     final allFavorited =
         selectedFavorites.isNotEmpty &&
         selectedFavorites.every(_favorites.contains);
@@ -1243,10 +1336,11 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
         }
       }
     });
-    _showMessage(
-      allFavorited ? 'Removed from Favorites' : 'Added to Favorites',
-    );
     await _persistFavorites();
+    _showUndoableMessage(
+      allFavorited ? 'Removed from Favorites' : 'Added to Favorites',
+      () => _undoFavoriteStates(previousStates),
+    );
   }
 
   Future<void> _toggleFavorite(MediaAsset asset) async {
@@ -1259,9 +1353,23 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
         _favorites.add(path);
       }
     });
-    _showMessage(
+    await _persistFavorites();
+    _showUndoableMessage(
       wasFavorited ? 'Removed from Favorites' : 'Added to Favorites',
+      () => _undoFavoriteStates({path: wasFavorited}),
     );
+  }
+
+  Future<void> _undoFavoriteStates(Map<String, bool> previousStates) async {
+    setState(() {
+      for (final entry in previousStates.entries) {
+        if (entry.value) {
+          _favorites.add(entry.key);
+        } else {
+          _favorites.remove(entry.key);
+        }
+      }
+    });
     await _persistFavorites();
   }
 
@@ -1304,8 +1412,17 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
           enabled: _selectedFolders.length == 1 && _hasMutableFolderSelection,
           child: const ListTile(
             contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.drive_file_rename_outline),
+            leading: Icon(Icons.edit_outlined, size: 19),
             title: Text('Rename'),
+          ),
+        ),
+        PopupMenuItem(
+          value: 'trash-folder',
+          enabled: _hasMutableFolderSelection,
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.delete_outline_rounded, size: 19),
+            title: const Text('Move to Trash'),
           ),
         ),
         PopupMenuItem(
@@ -1314,7 +1431,8 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
           child: ListTile(
             contentPadding: EdgeInsets.zero,
             leading: Icon(
-              Icons.delete_outline,
+              Icons.delete_outline_rounded,
+              size: 19,
               color: Theme.of(context).colorScheme.error,
             ),
             title: Text(
@@ -1328,6 +1446,8 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     if (!mounted) return;
     if (action == 'rename') {
       await _renameSelectedFolder();
+    } else if (action == 'trash-folder') {
+      await _trashSelectedFolders();
     } else if (action == 'delete') {
       await _deleteSelectedFolders();
     }
@@ -1396,7 +1516,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
               value: 'rename',
               child: ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.drive_file_rename_outline),
+                leading: Icon(Icons.edit_outlined, size: 19),
                 title: Text('Rename'),
               ),
             ),
@@ -1407,6 +1527,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
             contentPadding: EdgeInsets.zero,
             leading: Icon(
               Icons.delete_outline_rounded,
+              size: 19,
               color: Theme.of(context).colorScheme.error,
             ),
             title: Text(
@@ -1541,9 +1662,10 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
                       : () => Navigator.of(dialogContext).pop(),
                   child: const Text('Cancel'),
                 ),
-                FilledButton(
+                FilledButton.icon(
                   onPressed: saving ? null : submit,
-                  child: Text(saving ? 'Renaming…' : 'Rename'),
+                  icon: const Icon(Icons.edit_outlined, size: 19),
+                  label: Text(saving ? 'Renaming…' : 'Rename'),
                 ),
               ],
             );
@@ -1633,11 +1755,104 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     _movingMedia = false;
     _scanQueued = false;
     await _scan();
+    Future<void> undoFolderRename() =>
+        _undoFolderRename(root, oldPath, newPath, affected);
     if (failures.isEmpty) {
-      _showMessage('Folder renamed');
+      _showUndoableMessage('Folder renamed', undoFolderRename);
     } else {
       _showError(
         'Folder renamed, but some media references could not be updated: ${failures.join('; ')}',
+      );
+      _showUndoableMessage('Folder renamed', undoFolderRename);
+    }
+  }
+
+  Future<void> _undoFolderRename(
+    String root,
+    String oldPath,
+    String newPath,
+    List<MediaAsset> affected,
+  ) async {
+    final restoredPath = _normalizePath(
+      await _library.renameFolder(root, newPath, p.basename(oldPath)),
+    );
+    final replacements = <String, MediaAsset>{};
+    final failures = <String>[];
+    for (final asset in affected) {
+      final currentPath = _remapFolderPath(asset.path, oldPath, newPath);
+      final path = p.join(restoredPath, p.relative(asset.path, from: oldPath));
+      try {
+        replacements[currentPath] = await MediaAsset.fromFile(
+          File(path),
+          root: root,
+        );
+      } catch (error) {
+        failures.add('${asset.name}: $error');
+      }
+      try {
+        await _chatStore.replaceMediaPath(currentPath, path);
+      } catch (error) {
+        failures.add('${asset.name} chat references: $error');
+      }
+      try {
+        await _library.removeSemanticIndexEntries([currentPath]);
+      } catch (error) {
+        failures.add('${asset.name} search index: $error');
+      }
+    }
+    if (!mounted) return;
+    final remappedSelection = _selectedPaths
+        .map((path) => _remapFolderPath(path, newPath, restoredPath))
+        .toSet();
+    final remappedFavorites = _favorites
+        .map((path) => _remapFolderPath(path, newPath, restoredPath))
+        .toSet();
+    final relativeOldFolder = p.relative(oldPath, from: root);
+    final relativeRestoredFolder = p.relative(restoredPath, from: root);
+    var favoritesChanged = false;
+    setState(() {
+      _assets = _assets
+          .map((asset) => replacements[asset.path] ?? asset)
+          .toList(growable: false);
+      _selectedPaths
+        ..clear()
+        ..addAll(remappedSelection);
+      favoritesChanged =
+          !_favorites.containsAll(remappedFavorites) ||
+          !remappedFavorites.containsAll(_favorites);
+      _favorites
+        ..clear()
+        ..addAll(remappedFavorites);
+      _knownFolders = _knownFolders
+          .map(
+            (folder) => folder == relativeOldFolder
+                ? relativeRestoredFolder
+                : folder.startsWith('$relativeOldFolder${p.separator}')
+                ? '$relativeRestoredFolder${folder.substring(relativeOldFolder.length)}'
+                : folder,
+          )
+          .toList(growable: false);
+      for (final asset in affected) {
+        final replacement =
+            replacements[_remapFolderPath(asset.path, oldPath, newPath)];
+        if (replacement != null) {
+          _remapInMemoryMediaPath(
+            _remapFolderPath(asset.path, oldPath, newPath),
+            replacement,
+          );
+        }
+      }
+      _analyses.removeWhere((path, _) => _isWithinPath(newPath, path));
+      _analysisNotifier.value = Map.of(_analyses);
+    });
+    if (favoritesChanged) await _persistFavorites();
+    if (_cachedKeyCount > 0 && replacements.isNotEmpty) {
+      unawaited(_queueMediaAnalysis(root, replacements.values.toList()));
+    }
+    await _scan();
+    if (failures.isNotEmpty) {
+      throw StateError(
+        'The folder was restored, but some media references could not be updated: ${failures.join('; ')}',
       );
     }
   }
@@ -1661,6 +1876,255 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
           .map((path) => path == oldPath ? replacement.path : path)
           .toList(growable: false);
       if (message.generated?.path == oldPath) message.generated = replacement;
+    }
+  }
+
+  Future<List<String>> _syncMediaPathChanges(
+    Map<String, MediaAsset> replacements, {
+    bool replaceChatReferences = true,
+    bool updateFavorites = true,
+  }) async {
+    final failures = <String>[];
+    for (final entry in replacements.entries) {
+      if (replaceChatReferences) {
+        try {
+          await _chatStore.replaceMediaPath(entry.key, entry.value.path);
+        } catch (error) {
+          failures.add('${p.basename(entry.key)} chat references: $error');
+        }
+      }
+      try {
+        await _library.removeSemanticIndexEntries([entry.key]);
+      } catch (error) {
+        failures.add('${p.basename(entry.key)} search index: $error');
+      }
+    }
+    if (!mounted) return failures;
+    var favoritesChanged = false;
+    setState(() {
+      _assets = _assets
+          .map((asset) => replacements[asset.path] ?? asset)
+          .toList(growable: false);
+      _lockedAssets = _lockedAssets
+          .map((asset) => replacements[asset.path] ?? asset)
+          .toList(growable: false);
+      for (final entry in replacements.entries) {
+        final replacement = entry.value;
+        if (_selectedPaths.remove(entry.key)) {
+          _selectedPaths.add(replacement.path);
+        }
+        if (updateFavorites) {
+          favoritesChanged =
+              _replaceFavoritePath(entry.key, replacement.path) ||
+              favoritesChanged;
+        }
+        _analyses.remove(entry.key);
+        _remapInMemoryMediaPath(entry.key, replacement);
+      }
+      _analysisNotifier.value = Map.of(_analyses);
+    });
+    if (favoritesChanged) await _persistFavorites();
+    final root = _root;
+    if (root != null && _cachedKeyCount > 0) {
+      final visible = replacements.values
+          .where(
+            (asset) => !_isWithinPath(
+              _normalizePath(p.join(root, '.locked')),
+              _normalizePath(asset.path),
+            ),
+          )
+          .toList(growable: false);
+      if (visible.isNotEmpty) {
+        unawaited(_queueMediaAnalysis(root, visible));
+      }
+    }
+    return failures;
+  }
+
+  Future<Map<String, MediaAsset>> _undoMoveAssets(
+    String root,
+    Map<String, MediaAsset> movedAssets,
+  ) async {
+    final returned = <String, MediaAsset>{};
+    final failures = <String>[];
+    final lockedRoot = _normalizePath(p.join(root, '.locked'));
+    for (final entry in movedAssets.entries) {
+      final oldPath = _normalizePath(entry.key);
+      final currentAsset = entry.value;
+      final currentPath = _normalizePath(currentAsset.path);
+      final wasLocked = _isWithinPath(lockedRoot, oldPath);
+      final isLocked = _isWithinPath(lockedRoot, currentPath);
+      try {
+        late final MediaAsset movedBack;
+        if (isLocked && !wasLocked) {
+          movedBack = await _library.restoreFromLockedToFolder(
+            currentAsset,
+            root,
+            p.dirname(oldPath),
+          );
+        } else if (wasLocked && !isLocked) {
+          movedBack = await _library.moveToLocked(currentAsset, root);
+        } else {
+          movedBack = await _library.moveToFolder(
+            currentAsset,
+            root,
+            p.dirname(oldPath),
+          );
+        }
+        returned[currentPath] = movedBack;
+      } catch (error) {
+        failures.add('${currentAsset.name}: $error');
+      }
+    }
+    failures.addAll(
+      await _syncMediaPathChanges(
+        returned,
+        replaceChatReferences: true,
+        updateFavorites: true,
+      ),
+    );
+    await _scan();
+    if (_lockedUnlocked && _section == _GallerySection.locked) {
+      await _refreshLockedAssets(root, session: _lockedSession);
+    }
+    if (failures.isNotEmpty) throw StateError(failures.join('; '));
+    return returned;
+  }
+
+  Future<void> _trashSelectedFolders() async {
+    final root = _root;
+    if (root == null || !_hasMutableFolderSelection) return;
+    if (_scanning || _movingMedia) {
+      _showMessage('Wait for the current library operation to finish');
+      return;
+    }
+    final selected = _selectedFolders
+        .where((folder) => folder != 'Root folder')
+        .toList(growable: false);
+    final paths = <String>[];
+    for (final label in selected) {
+      final path = _normalizePath(_folderPath(label));
+      if (!paths.any((parent) => _isWithinPath(parent, path))) paths.add(path);
+    }
+    final affected = _assets
+        .where((asset) {
+          final path = _normalizePath(asset.path);
+          return paths.any((folder) => _isWithinPath(folder, path));
+        })
+        .toList(growable: false);
+    final previousFavorites = {
+      for (final asset in affected)
+        _normalizePath(asset.path): _favorites.contains(
+          _normalizePath(asset.path),
+        ),
+    };
+    if (_sending ||
+        affected.any((asset) => asset.path == _analysisCurrentPath)) {
+      _showMessage(
+        'Wait for the current AI operation on this folder to finish before moving it to Trash',
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Move ${paths.length} folder(s) to Trash?'),
+        content: const Text(
+          'The selected folders and all their contents will be moved to Trash.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(context, true),
+            icon: const Icon(Icons.delete_outline_rounded, size: 19),
+            label: const Text('Move to Trash'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (_scanning ||
+        _movingMedia ||
+        _sending ||
+        affected.any((asset) => asset.path == _analysisCurrentPath)) {
+      _showMessage('Wait for the current library or AI operation to finish');
+      return;
+    }
+
+    late final Map<String, String> chatReferenceSnapshot;
+    try {
+      chatReferenceSnapshot = await _chatStore.captureMediaReferences(
+        affected.map((asset) => asset.path),
+      );
+    } catch (error) {
+      _showError('Could not prepare Undo for moved folders: $error');
+      return;
+    }
+    final moved = <String>[];
+    final failures = <String>[];
+    _movingMedia = true;
+    try {
+      for (final path in paths) {
+        try {
+          await _library.moveFolderToTrash(root, path);
+          moved.add(path);
+        } catch (error) {
+          failures.add('${p.basename(path)}: $error');
+        }
+      }
+    } finally {
+      _movingMedia = false;
+    }
+    if (!mounted) return;
+    final movedAssets = affected
+        .where(
+          (asset) => moved.any(
+            (folder) => _isWithinPath(folder, _normalizePath(asset.path)),
+          ),
+        )
+        .toList(growable: false);
+    final movedMediaPaths = movedAssets.map((asset) => asset.path).toSet();
+    var favoritesChanged = false;
+    setState(() {
+      _assets.removeWhere((asset) => movedMediaPaths.contains(asset.path));
+      _selectedPaths.removeWhere(
+        (path) => moved.any((folder) => _isWithinPath(folder, path)),
+      );
+      _selectedFolders.clear();
+      favoritesChanged = _removeFavoritePaths(movedMediaPaths);
+    });
+    if (favoritesChanged) await _persistFavorites();
+    await _purgeDeletedMedia(movedMediaPaths);
+    await _scan();
+    final refreshed = await _refreshTrash();
+    final movedPathSet = moved.map(_normalizePath).toSet();
+    final undoEntries = _trashEntries
+        .where(
+          (entry) => movedPathSet.contains(_normalizePath(entry.originalPath)),
+        )
+        .toList(growable: false);
+    final undoReady = refreshed && undoEntries.length == movedPathSet.length;
+    if (failures.isNotEmpty) {
+      _showError(
+        'Could not move some folders to Trash: ${failures.join('; ')}',
+      );
+    }
+    if (moved.isNotEmpty && undoReady) {
+      _showUndoableMessage('Moved to Trash', () {
+        return _undoMovedToTrash(
+          root,
+          undoEntries,
+          previousFavorites,
+          chatReferenceSnapshot,
+        );
+      });
+    } else if (moved.isNotEmpty) {
+      _showError(
+        'Folders were moved to Trash, but Undo could not be prepared.',
+      );
     }
   }
 
@@ -1704,13 +2168,14 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
             onPressed: () => Navigator.pop(context, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          FilledButton.icon(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(context).colorScheme.error,
               foregroundColor: Theme.of(context).colorScheme.onError,
             ),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Delete'),
+            icon: const Icon(Icons.delete_outline_rounded, size: 19),
+            label: const Text('Delete'),
           ),
         ],
       ),
@@ -1864,7 +2329,14 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
       controller.dispose();
     }
     if (createdPath == null || !mounted) return;
-    _showMessage('Folder created');
+    final createdFolderPath = createdPath;
+    _showUndoableMessage('Folder created', () async {
+      await _library.deleteEmptyFolder(root, createdFolderPath);
+      if (_selectedFolderPath == createdFolderPath) {
+        setState(() => _selectedFolderPath = null);
+      }
+      await _scan();
+    });
     await _scan();
   }
 
@@ -1963,6 +2435,7 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
                     if (value != null) choice = value;
                   }),
                   child: ListView(
+                    primary: false,
                     shrinkWrap: true,
                     children: [
                       for (final folder in destinations)
@@ -2110,15 +2583,40 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
       final successMessage = movedCount == 1
           ? 'Moved to $destinationLabel'
           : 'Moved $movedCount items to $destinationLabel';
+      Future<void> undoMove() async {
+        final returnedAssets = <String, MediaAsset>{};
+        final undoFailures = <String>[];
+        for (final entry in movedAssets.entries) {
+          try {
+            returnedAssets[entry.value.path] = await _library.moveToFolder(
+              entry.value,
+              root,
+              p.dirname(entry.key),
+            );
+          } catch (error) {
+            undoFailures.add('${entry.value.name}: $error');
+          }
+        }
+        final syncFailures = await _syncMediaPathChanges(returnedAssets);
+        undoFailures.addAll(syncFailures);
+        await _scan();
+        if (undoFailures.isNotEmpty) {
+          throw StateError(undoFailures.join('; '));
+        }
+      }
+
       if (failures.isNotEmpty) {
         _showError(
           '${movedCount > 0 ? '$successMessage; ' : 'Could not move items to $destinationLabel; '}'
           '${failures.join('; ')}',
         );
+        if (movedCount > 0) {
+          _showUndoableMessage(successMessage, undoMove);
+        }
       } else if (movedCount == 0) {
         _showMessage('Items are already in $destinationLabel');
       } else {
-        _showMessage(successMessage);
+        _showUndoableMessage(successMessage, undoMove);
       }
     } finally {
       _movingMedia = false;
@@ -2130,6 +2628,8 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
   }
 
   Future<void> _trashSelected() async {
+    final root = _root;
+    if (root == null) return;
     final lockedMode = _section == _GallerySection.locked;
     final sourceAssets = lockedMode ? _lockedAssets : _assets;
     final selected = sourceAssets
@@ -2148,14 +2648,34 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
             onPressed: () => Navigator.pop(context, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Move to Trash'),
+            icon: const Icon(Icons.delete_outline_rounded, size: 19),
+            label: const Text('Move to Trash'),
           ),
         ],
       ),
     );
     if (confirmed != true || (lockedMode && !_lockedUnlocked)) return;
+    final previousFavorites = {
+      for (final asset in selected)
+        _normalizePath(asset.path): _favorites.contains(
+          _normalizePath(asset.path),
+        ),
+    };
+    late final Map<String, String> chatReferenceSnapshot;
+    try {
+      chatReferenceSnapshot = await _chatStore.captureMediaReferences(
+        selected.map((asset) => asset.path),
+      );
+    } catch (error) {
+      _showError('Could not prepare Undo for moved media: $error');
+      return;
+    }
     final trashed = <String>{};
     final failures = <String>[];
     for (final asset in selected) {
@@ -2179,10 +2699,138 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     });
     if (favoritesChanged) await _persistFavorites();
     final cachesPurged = await _purgeDeletedMedia(trashed.toSet());
+    List<TrashEntry> undoEntries = [];
+    if (trashed.isNotEmpty) {
+      try {
+        final currentTrash = await _library.listTrash(
+          root,
+          includeLocked: lockedMode,
+        );
+        final trashedPaths = trashed.map(_normalizePath).toSet();
+        undoEntries = currentTrash
+            .where(
+              (entry) =>
+                  trashedPaths.contains(_normalizePath(entry.originalPath)),
+            )
+            .toList(growable: false);
+      } catch (error) {
+        _showError('Could not prepare Undo for moved media: $error');
+      }
+    }
     if (failures.isNotEmpty) {
       _showError('Could not move some items to Trash: ${failures.join('; ')}');
+    }
+    if (trashed.isNotEmpty && undoEntries.length == trashed.length) {
+      _showUndoableMessage('Media deleted', () {
+        return _undoMovedToTrash(
+          root,
+          undoEntries,
+          previousFavorites,
+          chatReferenceSnapshot,
+        );
+      });
     } else if (trashed.isNotEmpty && cachesPurged) {
       _showMessage('Media deleted');
+    }
+  }
+
+  Future<void> _permanentlyDeleteSelectedTrash() async {
+    final root = _root;
+    final selected = _trashEntries
+        .where((entry) => _selectedPaths.contains(entry.selectionKey))
+        .toList(growable: false);
+    if (root == null || selected.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Permanently delete ${selected.length} item(s)?'),
+        content: const Text(
+          'Selected items and all folder contents will be permanently deleted.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            icon: const Icon(Icons.delete_forever_rounded, size: 19),
+            label: const Text('Delete permanently'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    final deleted = <TrashEntry>[];
+    final failures = <String>[];
+    for (final entry in selected) {
+      try {
+        await _library.deleteTrashEntry(entry, root);
+        deleted.add(entry);
+      } catch (error) {
+        failures.add('${entry.name}: $error');
+      }
+    }
+    if (!mounted) return;
+    final deletedKeys = deleted.map((entry) => entry.selectionKey).toSet();
+    final mediaPaths = deleted
+        .expand((entry) => entry.originalMediaPaths)
+        .toSet();
+    var favoritesChanged = false;
+    setState(() {
+      _trashEntries.removeWhere(
+        (entry) => deletedKeys.contains(entry.selectionKey),
+      );
+      _selectedPaths.removeAll(deletedKeys);
+      favoritesChanged = _removeFavoritePaths(mediaPaths);
+    });
+    if (favoritesChanged) await _persistFavorites();
+    final cachesPurged = await _purgeDeletedMedia(mediaPaths);
+    final refreshed = await _refreshTrash();
+    if (failures.isNotEmpty) {
+      _showError(
+        'Could not permanently delete some Trash items: ${failures.join('; ')}',
+      );
+    } else if (deleted.isNotEmpty && cachesPurged && refreshed) {
+      _showMessage('Permanently deleted');
+    }
+  }
+
+  Future<void> _restoreSelectedTrash() async {
+    final root = _root;
+    final selected = _trashEntries
+        .where((entry) => _selectedPaths.contains(entry.selectionKey))
+        .toList(growable: false);
+    if (root == null || selected.isEmpty) return;
+    final restored = <TrashEntry>[];
+    final failures = <String>[];
+    for (final entry in selected) {
+      try {
+        await _library.restoreTrashEntry(entry, root);
+        restored.add(entry);
+      } catch (error) {
+        failures.add('${entry.name}: $error');
+      }
+    }
+    if (!mounted) return;
+    final restoredKeys = restored.map((entry) => entry.selectionKey).toSet();
+    setState(() {
+      _trashEntries.removeWhere(
+        (entry) => restoredKeys.contains(entry.selectionKey),
+      );
+      _selectedPaths.removeAll(restoredKeys);
+    });
+    await _scan();
+    final refreshed = await _refreshTrash();
+    if (failures.isNotEmpty) {
+      _showError('Could not restore some Trash items: ${failures.join('; ')}');
+    } else if (restored.isNotEmpty && refreshed) {
+      _showMessage('Restored to original location');
     }
   }
 
@@ -2235,6 +2883,15 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
       return;
     }
 
+    late final Map<String, String> chatReferenceSnapshot;
+    try {
+      chatReferenceSnapshot = await _chatStore.captureMediaReferences(
+        selected.map((asset) => asset.path),
+      );
+    } catch (error) {
+      _showError('Could not prepare Undo for Locked Folder move: $error');
+      return;
+    }
     final sourcePaths = selected.map((asset) => asset.path).toSet();
     _lockedAnalysisPaths.addAll(sourcePaths);
     _analysisQueue.removeWhere((item) => sourcePaths.contains(item.asset.path));
@@ -2284,8 +2941,21 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
       if (!mounted) return;
       if (failures.isNotEmpty) {
         _showError('Could not lock some items: ${failures.join('; ')}');
-      } else {
-        _showMessage('Moved to Locked Folder');
+      }
+      if (movedPaths.isNotEmpty) {
+        final successfulMoves = {
+          for (final path in movedPaths) path: movedAssets[path]!,
+        };
+        _showUndoableMessage('Moved to Locked Folder', () async {
+          final restored = await _undoMoveAssets(root, successfulMoves);
+          await _chatStore.restoreMediaReferences(chatReferenceSnapshot);
+          for (final entry in successfulMoves.entries) {
+            final returned = restored[entry.value.path];
+            if (returned != null && returned.path != entry.key) {
+              await _chatStore.replaceMediaPath(entry.key, returned.path);
+            }
+          }
+        });
       }
     } finally {
       _movingMedia = false;
@@ -2332,6 +3002,118 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     }
     if (mounted) setState(() => _forgetAiReferences(paths));
     return succeeded;
+  }
+
+  Future<void> _undoMovedToTrash(
+    String root,
+    List<TrashEntry> entries,
+    Map<String, bool> previousFavorites,
+    Map<String, String> chatReferenceSnapshot,
+  ) async {
+    final restored = <({TrashEntry entry, String path})>[];
+    final restoredPaths = <String, String>{};
+    final failures = <String>[];
+    final lockedRoot = _normalizePath(p.join(root, '.locked'));
+    for (final entry in entries) {
+      final lockedOrigin = _isWithinPath(
+        lockedRoot,
+        _normalizePath(entry.originalPath),
+      );
+      if (lockedOrigin && !_lockedUnlocked) {
+        throw StateError(
+          'Unlock the Locked Folder before undoing this Trash move.',
+        );
+      }
+      try {
+        final path = await _library.restoreTrashEntry(
+          entry,
+          root,
+          allowLocked: lockedOrigin,
+        );
+        restored.add((entry: entry, path: path));
+        for (final media in entry.media) {
+          final oldPath = _normalizePath(media.originalPath);
+          final newPath = entry.isDirectory
+              ? _normalizePath(
+                  p.join(
+                    path,
+                    p.relative(media.originalPath, from: entry.originalPath),
+                  ),
+                )
+              : _normalizePath(path);
+          restoredPaths[oldPath] = newPath;
+        }
+      } catch (error) {
+        failures.add('${entry.name}: $error');
+      }
+    }
+
+    if (mounted && restored.isNotEmpty) {
+      try {
+        await _chatStore.restoreMediaReferences(chatReferenceSnapshot);
+        for (final entry in restoredPaths.entries) {
+          if (entry.key != entry.value) {
+            await _chatStore.replaceMediaPath(entry.key, entry.value);
+          }
+        }
+      } catch (error) {
+        failures.add('Chat references: $error');
+      }
+      var favoritesChanged = false;
+      setState(() {
+        for (final item in restored) {
+          for (final media in item.entry.media) {
+            final originalPath = _normalizePath(media.originalPath);
+            final restoredMediaPath = item.entry.isDirectory
+                ? _normalizePath(
+                    p.join(
+                      item.path,
+                      p.relative(
+                        media.originalPath,
+                        from: item.entry.originalPath,
+                      ),
+                    ),
+                  )
+                : _normalizePath(item.path);
+            if (previousFavorites[originalPath] == true) {
+              _favorites.add(restoredMediaPath);
+              favoritesChanged = true;
+            }
+            for (var index = 0; index < _attachments.length; index++) {
+              if (_normalizePath(_attachments[index]) == originalPath) {
+                _attachments[index] = restoredMediaPath;
+              }
+            }
+            if (_chatContext?.path != null &&
+                _normalizePath(_chatContext!.path) == originalPath) {
+              _chatContext = _remapAssetPath(media.asset, restoredMediaPath);
+            }
+          }
+          _selectedPaths.remove(item.entry.selectionKey);
+        }
+        for (final message in _messages) {
+          message.attachments = message.attachments
+              .map((path) => restoredPaths[_normalizePath(path)] ?? path)
+              .toList(growable: false);
+          final generatedPath = message.generated?.path;
+          if (generatedPath != null &&
+              restoredPaths.containsKey(_normalizePath(generatedPath))) {
+            message.generated = _remapAssetPath(
+              message.generated!,
+              restoredPaths[_normalizePath(generatedPath)]!,
+            );
+          }
+        }
+      });
+      if (favoritesChanged) await _persistFavorites();
+      await _scan();
+      if (_lockedUnlocked && _section == _GallerySection.locked) {
+        await _refreshLockedAssets(root, session: _lockedSession);
+      }
+      await _refreshTrash();
+    }
+    if (failures.isNotEmpty) throw StateError(failures.join('; '));
+    if (restored.isEmpty) throw StateError('No Trash items could be restored.');
   }
 
   Future<void> _restoreSelected() async {
@@ -2390,10 +3172,16 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     if (favoritesChanged) await _persistFavorites();
     if (failures.isNotEmpty) {
       _showError('Could not restore some items: ${failures.join('; ')}');
-    } else {
-      _showMessage('Restored to Library');
     }
-    if (restored.isNotEmpty) await _scan();
+    if (restored.isNotEmpty) {
+      await _scan();
+      final restoredMapping = {
+        for (final path in restored) path: restoredAssets[path]!,
+      };
+      _showUndoableMessage('Restored to Library', () {
+        return _undoMoveAssets(root, restoredMapping);
+      });
+    }
   }
 
   Future<void> _rename(MediaAsset asset) async {
@@ -2416,9 +3204,10 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
             onPressed: () => Navigator.pop(context),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          FilledButton.icon(
             onPressed: () => Navigator.pop(context, controller.text),
-            child: const Text('Rename'),
+            icon: const Icon(Icons.edit_outlined, size: 19),
+            label: const Text('Rename'),
           ),
         ],
       ),
@@ -2427,24 +3216,26 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     if (name == null || _root == null) return;
     try {
       final renamed = await _library.rename(asset, name, _root!);
-      var favoriteMoved = false;
-      setState(() {
-        _assets = _assets
-            .map((item) => item.path == asset.path ? renamed : item)
-            .toList();
-        favoriteMoved = _replaceFavoritePath(asset.path, renamed.path);
-        if (_selectedPaths.remove(asset.path)) {
-          _selectedPaths.add(renamed.path);
-        }
+      final failures = await _syncMediaPathChanges({asset.path: renamed});
+      if (failures.isNotEmpty) {
+        _showError(
+          'Media renamed, but some references failed: ${failures.join('; ')}',
+        );
+      }
+      _showUndoableMessage('Media renamed', () async {
+        final reversed = await _library.rename(renamed, asset.name, _root!);
+        final failures = await _syncMediaPathChanges({renamed.path: reversed});
+        await _scan();
+        if (failures.isNotEmpty) throw StateError(failures.join('; '));
       });
-      if (favoriteMoved) await _persistFavorites();
-      _showMessage('Media renamed');
     } catch (error) {
       _showError('Could not rename media: $error');
     }
   }
 
   Future<void> _trash(MediaAsset asset, {bool lockedMode = false}) async {
+    final root = _root;
+    if (root == null) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -2455,15 +3246,24 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
             onPressed: () => Navigator.pop(context, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Move to Trash'),
+            icon: const Icon(Icons.delete_outline_rounded, size: 19),
+            label: const Text('Move to Trash'),
           ),
         ],
       ),
     );
     if (confirmed != true) return;
     try {
+      final favoriteBefore = _favorites.contains(_normalizePath(asset.path));
+      final chatSnapshot = await _chatStore.captureMediaReferences([
+        asset.path,
+      ]);
       await _library.moveToTrash(asset);
       var favoriteRemoved = false;
       setState(() {
@@ -2476,8 +3276,26 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
         _selectedPaths.remove(asset.path);
       });
       if (favoriteRemoved) await _persistFavorites();
-      final cachesPurged = await _purgeDeletedMedia({asset.path});
-      if (cachesPurged) _showMessage('Media deleted');
+      await _purgeDeletedMedia({asset.path});
+      final entries = await _library.listTrash(root, includeLocked: lockedMode);
+      final entry = entries.cast<TrashEntry?>().firstWhere(
+        (item) =>
+            item != null &&
+            _normalizePath(item.originalPath) == _normalizePath(asset.path),
+        orElse: () => null,
+      );
+      if (entry == null) {
+        _showError('Media was moved to Trash, but Undo could not be prepared.');
+      } else {
+        _showUndoableMessage('Media deleted', () {
+          return _undoMovedToTrash(
+            root,
+            [entry],
+            {_normalizePath(asset.path): favoriteBefore},
+            chatSnapshot,
+          );
+        });
+      }
     } catch (error) {
       _showError('Could not move media to Trash: $error');
     }
@@ -2607,33 +3425,68 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     try {
       var favoritesChanged = false;
       if (action.trash) {
+        final root = _root;
+        if (root == null) throw StateError('Choose a library folder first.');
+        final favoriteBefore = _favorites.contains(
+          _normalizePath(action.asset.path),
+        );
+        final chatSnapshot = await _chatStore.captureMediaReferences([
+          action.asset.path,
+        ]);
         await _library.moveToTrash(action.asset);
         setState(() {
           _assets.removeWhere((item) => item.path == action.asset.path);
           favoritesChanged = _removeFavoritePaths([action.asset.path]);
           _selectedPaths.remove(action.asset.path);
         });
-        final cachesPurged = await _purgeDeletedMedia({action.asset.path});
-        if (cachesPurged) _showMessage('Media deleted');
+        await _purgeDeletedMedia({action.asset.path});
+        final entries = await _library.listTrash(root);
+        final entry = entries.cast<TrashEntry?>().firstWhere(
+          (item) =>
+              item != null &&
+              _normalizePath(item.originalPath) ==
+                  _normalizePath(action.asset.path),
+          orElse: () => null,
+        );
+        if (entry == null) {
+          throw StateError('Trash metadata could not be found for Undo.');
+        }
+        _showUndoableMessage('Media deleted', () {
+          return _undoMovedToTrash(
+            root,
+            [entry],
+            {_normalizePath(action.asset.path): favoriteBefore},
+            chatSnapshot,
+          );
+        });
       } else {
+        final root = _root;
+        if (root == null) throw StateError('Choose a library folder first.');
         final renamed = await _library.rename(
           action.asset,
           action.newName!,
-          _root!,
+          root,
         );
-        setState(() {
-          _assets = _assets
-              .map((item) => item.path == action.asset.path ? renamed : item)
-              .toList();
-          favoritesChanged = _replaceFavoritePath(
-            action.asset.path,
-            renamed.path,
-          );
-          if (_selectedPaths.remove(action.asset.path)) {
-            _selectedPaths.add(renamed.path);
-          }
+        final failures = await _syncMediaPathChanges({
+          action.asset.path: renamed,
         });
-        _showMessage('Media renamed');
+        if (failures.isNotEmpty) {
+          _showError(
+            'Media renamed, but some references failed: ${failures.join('; ')}',
+          );
+        }
+        _showUndoableMessage('Media renamed', () async {
+          final reversed = await _library.rename(
+            renamed,
+            action.asset.name,
+            root,
+          );
+          final failures = await _syncMediaPathChanges({
+            renamed.path: reversed,
+          });
+          await _scan();
+          if (failures.isNotEmpty) throw StateError(failures.join('; '));
+        });
       }
       if (favoritesChanged) await _persistFavorites();
       final message = _messages.lastWhere((item) => item.action == action);
@@ -2666,6 +3519,32 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     _showToast(message, isError: false);
   }
 
+  void _showUndoableMessage(String message, Future<void> Function() undo) {
+    if (!mounted) return;
+    _undoStack.add((message: message, undo: undo));
+    if (_undoStack.length > 50) _undoStack.removeAt(0);
+    _showToast(message, isError: false, onUndo: () => unawaited(_undoLatest()));
+  }
+
+  Future<void> _undoLatest() async {
+    if (_undoStack.isEmpty) return;
+    final action = _undoStack.removeLast();
+    _toastTimer?.cancel();
+    if (mounted) {
+      setState(() {
+        _toastUndoAction = null;
+        _toastMessage = null;
+      });
+    }
+    _removeToastOverlay();
+    try {
+      await action.undo();
+      if (mounted) _showMessage('Undid ${action.message}');
+    } catch (error) {
+      _showError('Could not undo ${action.message}: $error');
+    }
+  }
+
   void _showError(String message) {
     if (!mounted) return;
     setState(() {
@@ -2678,7 +3557,11 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
     _showToast(message, isError: true);
   }
 
-  void _showToast(String message, {required bool isError}) {
+  void _showToast(
+    String message, {
+    required bool isError,
+    VoidCallback? onUndo,
+  }) {
     final cleanMessage = message
         .trim()
         .replaceFirst(RegExp(r'\.+$'), '')
@@ -2690,10 +3573,59 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
           : cleanMessage;
       _toastCopyText = message.trim();
       _toastIsError = isError;
+      _toastUndoAction = onUndo;
     });
+    _showToastOverlay();
     _toastTimer = Timer(Duration(seconds: isError ? 8 : 4), () {
-      if (mounted) setState(() => _toastMessage = null);
+      if (mounted) {
+        setState(() {
+          _toastMessage = null;
+          _toastUndoAction = null;
+        });
+        _removeToastOverlay();
+      }
     });
+  }
+
+  void _showToastOverlay() {
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+    final existing = _toastOverlayEntry;
+    if (existing != null) {
+      existing.markNeedsBuild();
+      return;
+    }
+    final entry = OverlayEntry(
+      builder: (overlayContext) {
+        final message = _toastMessage;
+        if (message == null) return const SizedBox.shrink();
+        return Positioned(
+          left: 0,
+          right: 0,
+          bottom: 22,
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: _CapsuleToast(
+              message: message,
+              copyMessage: _toastCopyText ?? message,
+              isError: _toastIsError,
+              onCopy: _copyErrorToClipboard,
+              onUndo: _toastUndoAction,
+            ),
+          ),
+        );
+      },
+    );
+    _toastOverlayEntry = entry;
+    overlay.insert(entry);
+  }
+
+  void _removeToastOverlay() {
+    final entry = _toastOverlayEntry;
+    if (entry == null) return;
+    _toastOverlayEntry = null;
+    entry.remove();
+    entry.dispose();
   }
 
   void _clearErrorNotifications() {
@@ -2768,15 +3700,30 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
       onClearFolderSelection: () => setState(() => _selectedFolders.clear()),
       onRenameSelectedFolder: _renameSelectedFolder,
       onDeleteSelectedFolders: _deleteSelectedFolders,
-      onSelectAll: () => setState(() {
-        if (_selectedPaths.length == selectionAssets.length) {
-          _selectedPaths.clear();
-        } else {
-          _selectedPaths
-            ..clear()
-            ..addAll(selectionAssets.map((asset) => asset.path));
+      onMoveSelectedFoldersToTrash: _trashSelectedFolders,
+      trashMode: _section == _GallerySection.trash,
+      onDeleteSelectedTrash: _permanentlyDeleteSelectedTrash,
+      onRestoreSelectedTrash: _restoreSelectedTrash,
+      onRefreshTrash: () => unawaited(_refreshTrash()),
+      onSelectAll: () {
+        if (_section == _GallerySection.trash) {
+          _toggleSelectAllTrash();
+          return;
         }
-      }),
+        setState(() {
+          final selectionPaths = selectionAssets
+              .map((asset) => asset.path)
+              .toList();
+          if (_selectedPaths.length == selectionPaths.length &&
+              _selectedPaths.containsAll(selectionPaths)) {
+            _selectedPaths.clear();
+          } else {
+            _selectedPaths
+              ..clear()
+              ..addAll(selectionPaths);
+          }
+        });
+      },
       onClearSelection: _clearSelection,
       onFavoriteSelected: () => unawaited(_toggleSelectedFavorites()),
       onSendSelected: _sendSelectedToChat,
@@ -2807,8 +3754,9 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
                       DropTarget(
                         onDragEntered: (_) {
                           final canImport =
-                              _section != _GallerySection.locked ||
-                              _lockedUnlocked;
+                              (_section != _GallerySection.locked ||
+                                  _lockedUnlocked) &&
+                              _section != _GallerySection.trash;
                           setState(() => _draggingSupportedFiles = canImport);
                         },
                         onDragExited: (_) {
@@ -2837,7 +3785,13 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
                                       _selectedFolderPath = null;
                                       _selectedPaths.clear();
                                       _selectedFolders.clear();
+                                      if (section == _GallerySection.trash) {
+                                        _searchController.clear();
+                                      }
                                     });
+                                    if (section == _GallerySection.trash) {
+                                      unawaited(_refreshTrash());
+                                    }
                                   },
                                   onSettings: _openSettings,
                                 ),
@@ -2894,6 +3848,26 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
                                                           _unlockLockedFolder,
                                                       onResetPin:
                                                           _confirmPinReset,
+                                                    )
+                                            : _section == _GallerySection.trash
+                                            ? _trashLoading
+                                                  ? const Center(
+                                                      child:
+                                                          CircularProgressIndicator(),
+                                                    )
+                                                  : _trashEntries.isEmpty
+                                                  ? _EmptyTrash(
+                                                      onRefresh: () =>
+                                                          unawaited(
+                                                            _refreshTrash(),
+                                                          ),
+                                                    )
+                                                  : _TrashGrid(
+                                                      entries: _trashEntries,
+                                                      selectedPaths:
+                                                          _selectedPaths,
+                                                      onToggleSelection:
+                                                          _toggleTrashSelection,
                                                     )
                                             : _section ==
                                                   _GallerySection.folders
@@ -3009,21 +3983,6 @@ class _GalleryHomeState extends State<GalleryHome> with WidgetsBindingObserver {
                             onOpenGenerated: _openViewer,
                           ),
                         ),
-                      if (_toastMessage != null)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 22,
-                          child: Align(
-                            alignment: Alignment.bottomCenter,
-                            child: _CapsuleToast(
-                              message: _toastMessage!,
-                              copyMessage: _toastCopyText ?? _toastMessage!,
-                              isError: _toastIsError,
-                              onCopy: _copyErrorToClipboard,
-                            ),
-                          ),
-                        ),
                     ],
                   ),
           ),
@@ -3108,9 +4067,26 @@ class _DashedRoundedBorderPainter extends CustomPainter {
       oldDelegate.color != color;
 }
 
-enum _GallerySection { photos, favorites, videos, generated, folders, locked }
+enum _GallerySection {
+  photos,
+  favorites,
+  videos,
+  generated,
+  folders,
+  trash,
+  locked,
+}
 
 typedef _MoveDestination = ({String? path, String label, bool isLocked});
+typedef _UndoAction = ({String message, Future<void> Function() undo});
+
+MediaAsset _remapAssetPath(MediaAsset asset, String path) => MediaAsset(
+  path: path,
+  name: p.basename(path),
+  kind: asset.kind,
+  size: asset.size,
+  modifiedAt: asset.modifiedAt,
+);
 
 RelativeRect _menuPosition(BuildContext context, Offset globalPosition) {
   final overlay = Overlay.of(context).context.findRenderObject()! as RenderBox;
@@ -3261,6 +4237,11 @@ class _GalleryNavigationState extends State<_GalleryNavigation> {
         section: _GallerySection.folders,
         label: 'Folders',
         icon: Icons.folder_outlined,
+      ),
+      (
+        section: _GallerySection.trash,
+        label: 'Trash',
+        icon: Icons.delete_outline_rounded,
       ),
     ];
     return AnimatedContainer(
@@ -3624,6 +4605,9 @@ class _ErrorNotificationPanel extends StatelessWidget {
                   tooltip: 'Clear all',
                   visualDensity: VisualDensity.compact,
                   onPressed: onClear,
+                  style: IconButton.styleFrom(
+                    foregroundColor: theme.colorScheme.error,
+                  ),
                   icon: const Icon(Icons.delete_outline_rounded, size: 19),
                 ),
               ],
@@ -3641,6 +4625,7 @@ class _ErrorNotificationPanel extends StatelessWidget {
                       ),
                     )
                   : ListView.separated(
+                      primary: false,
                       itemCount: notifications.length,
                       separatorBuilder: (_, _) => const Divider(height: 1),
                       itemBuilder: (context, index) {
@@ -3724,12 +4709,14 @@ class _CapsuleToast extends StatelessWidget {
     required this.copyMessage,
     required this.isError,
     required this.onCopy,
+    required this.onUndo,
   });
 
   final String message;
   final String copyMessage;
   final bool isError;
   final Future<bool> Function(String) onCopy;
+  final VoidCallback? onUndo;
 
   @override
   Widget build(BuildContext context) {
@@ -3767,6 +4754,19 @@ class _CapsuleToast extends StatelessWidget {
                   style: theme.textTheme.bodySmall?.copyWith(color: foreground),
                 ),
               ),
+              if (onUndo != null) ...[
+                const SizedBox(width: 4),
+                TextButton(
+                  onPressed: onUndo,
+                  style: TextButton.styleFrom(
+                    foregroundColor: foreground,
+                    minimumSize: const Size(0, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('Undo'),
+                ),
+              ],
               if (isError) ...[
                 const SizedBox(width: 5),
                 _CopyErrorButton(message: copyMessage, onCopy: onCopy),
@@ -3809,6 +4809,7 @@ class _TopBar extends StatelessWidget {
     required this.onClearFolderSelection,
     required this.onRenameSelectedFolder,
     required this.onDeleteSelectedFolders,
+    required this.onMoveSelectedFoldersToTrash,
     required this.onSelectAll,
     required this.onClearSelection,
     required this.onFavoriteSelected,
@@ -3816,6 +4817,10 @@ class _TopBar extends StatelessWidget {
     required this.onTrashSelected,
     required this.onMoveSelected,
     required this.onRestoreSelected,
+    required this.trashMode,
+    required this.onDeleteSelectedTrash,
+    required this.onRestoreSelectedTrash,
+    required this.onRefreshTrash,
   });
 
   final TextEditingController searchController;
@@ -3846,6 +4851,7 @@ class _TopBar extends StatelessWidget {
   final VoidCallback onClearFolderSelection;
   final VoidCallback onRenameSelectedFolder;
   final VoidCallback onDeleteSelectedFolders;
+  final VoidCallback onMoveSelectedFoldersToTrash;
   final VoidCallback onSelectAll;
   final VoidCallback onClearSelection;
   final VoidCallback onFavoriteSelected;
@@ -3853,6 +4859,10 @@ class _TopBar extends StatelessWidget {
   final VoidCallback onTrashSelected;
   final VoidCallback onMoveSelected;
   final VoidCallback onRestoreSelected;
+  final bool trashMode;
+  final VoidCallback onDeleteSelectedTrash;
+  final VoidCallback onRestoreSelectedTrash;
+  final VoidCallback onRefreshTrash;
 
   @override
   Widget build(BuildContext context) {
@@ -3876,7 +4886,84 @@ class _TopBar extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Row(
             children: [
-              if (lockedMode) ...[
+              if (trashMode) ...[
+                if (selectedCount > 0) ...[
+                  Expanded(
+                    child: SingleChildScrollView(
+                      primary: false,
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '$selectedCount selected',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton.icon(
+                            onPressed: onSelectAll,
+                            style: selectedActionStyle,
+                            icon: const Icon(
+                              Icons.select_all_rounded,
+                              size: 19,
+                            ),
+                            label: const Text('Select all / Clear'),
+                          ),
+                          TextButton.icon(
+                            onPressed: onDeleteSelectedTrash,
+                            style: TextButton.styleFrom(
+                              foregroundColor: theme.colorScheme.error,
+                              minimumSize: const Size(0, 38),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 19,
+                            ),
+                            label: const Text('Delete'),
+                          ),
+                          TextButton.icon(
+                            onPressed: onRestoreSelectedTrash,
+                            style: selectedActionStyle,
+                            icon: const Icon(Icons.restore_rounded, size: 19),
+                            label: const Text('Restore'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ] else ...[
+                  Expanded(
+                    child: Text(
+                      'Trash',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: onSelectAll,
+                    style: selectedActionStyle,
+                    icon: const Icon(Icons.select_all_rounded, size: 19),
+                    label: const Text('Select all / Clear'),
+                  ),
+                  IconButton(
+                    tooltip: 'Refresh Trash',
+                    onPressed: onRefreshTrash,
+                    icon: _RefreshArrowIcon(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  _buildUtilityPill(context),
+                ],
+              ] else if (lockedMode) ...[
                 Expanded(
                   child: Text(
                     'Locked Folder • Private & excluded from AI',
@@ -3940,7 +5027,7 @@ class _TopBar extends StatelessWidget {
                       width: 38,
                       height: 38,
                     ),
-                    icon: const Icon(Icons.delete_outline_rounded),
+                    icon: const Icon(Icons.delete_outline_rounded, size: 19),
                   ),
                 ],
                 if (lockedUnlocked) ...[
@@ -3965,6 +5052,7 @@ class _TopBar extends StatelessWidget {
               ] else if (folderSelectionCount > 0) ...[
                 Expanded(
                   child: SingleChildScrollView(
+                    primary: false,
                     scrollDirection: Axis.horizontal,
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -3992,10 +5080,7 @@ class _TopBar extends StatelessWidget {
                               ? onRenameSelectedFolder
                               : null,
                           style: selectedActionStyle,
-                          icon: const Icon(
-                            Icons.drive_file_rename_outline,
-                            size: 18,
-                          ),
+                          icon: const Icon(Icons.edit_outlined, size: 19),
                           label: const Text('Rename'),
                         ),
                         TextButton.icon(
@@ -4014,9 +5099,18 @@ class _TopBar extends StatelessWidget {
                           ),
                           icon: const Icon(
                             Icons.delete_outline_rounded,
-                            size: 18,
+                            size: 19,
                           ),
                           label: const Text('Delete'),
+                        ),
+                        TextButton.icon(
+                          onPressed: onMoveSelectedFoldersToTrash,
+                          style: selectedActionStyle,
+                          icon: const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 19,
+                          ),
+                          label: const Text('Move to Trash'),
                         ),
                       ],
                     ),
@@ -4031,6 +5125,7 @@ class _TopBar extends StatelessWidget {
               ] else if (selectedCount > 0) ...[
                 Expanded(
                   child: SingleChildScrollView(
+                    primary: false,
                     scrollDirection: Axis.horizontal,
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -4099,7 +5194,7 @@ class _TopBar extends StatelessWidget {
                           ),
                           icon: const Icon(
                             Icons.delete_outline_rounded,
-                            size: 18,
+                            size: 19,
                           ),
                           label: const Text('Move to Trash'),
                         ),
@@ -4392,6 +5487,7 @@ class _MediaPickerDialogState extends State<_MediaPickerDialog> {
               child: Text('No photos or videos are available in this folder.'),
             )
           : GridView.builder(
+              primary: false,
               padding: const EdgeInsets.all(4),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
@@ -4579,6 +5675,251 @@ class _EmptyLibrary extends StatelessWidget {
         ],
       ],
     ),
+  );
+}
+
+class _RefreshArrowIcon extends StatelessWidget {
+  const _RefreshArrowIcon({required this.color, this.size = 24});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: size,
+    child: CustomPaint(painter: _RefreshArrowPainter(color)),
+  );
+}
+
+class _RefreshArrowPainter extends CustomPainter {
+  const _RefreshArrowPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = size.shortestSide * .32;
+    const startAngle = -math.pi * .75;
+    const sweepAngle = math.pi * 1.65;
+    final strokeWidth = size.shortestSide * .1;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round;
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius),
+      startAngle,
+      sweepAngle,
+      false,
+      paint,
+    );
+
+    final endAngle = startAngle + sweepAngle;
+    final tip =
+        center + Offset(math.cos(endAngle), math.sin(endAngle)) * radius;
+    final direction = Offset(-math.sin(endAngle), math.cos(endAngle));
+    final base = tip - direction * (size.shortestSide * .2);
+    final normal = Offset(-direction.dy, direction.dx) *
+        (size.shortestSide * .16);
+    final arrow = Path()
+      ..moveTo(tip.dx, tip.dy)
+      ..lineTo(base.dx + normal.dx, base.dy + normal.dy)
+      ..lineTo(base.dx - normal.dx, base.dy - normal.dy)
+      ..close();
+    canvas.drawPath(
+      arrow,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.fill,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_RefreshArrowPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+class _EmptyTrash extends StatelessWidget {
+  const _EmptyTrash({required this.onRefresh});
+
+  final VoidCallback onRefresh;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          Icons.delete_outline_rounded,
+          size: 48,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(height: 14),
+        Text('Trash is empty', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 10),
+        TextButton.icon(
+          onPressed: onRefresh,
+          icon: _RefreshArrowIcon(
+            color: Theme.of(context).colorScheme.primary,
+            size: 18,
+          ),
+          label: const Text('Refresh'),
+        ),
+      ],
+    ),
+  );
+}
+
+class _TrashGrid extends StatelessWidget {
+  const _TrashGrid({
+    required this.entries,
+    required this.selectedPaths,
+    required this.onToggleSelection,
+  });
+
+  final List<TrashEntry> entries;
+  final Set<String> selectedPaths;
+  final ValueChanged<TrashEntry> onToggleSelection;
+
+  @override
+  Widget build(BuildContext context) => GridView.builder(
+    primary: false,
+    padding: const EdgeInsets.all(22),
+    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: 260,
+      childAspectRatio: .95,
+      crossAxisSpacing: 16,
+      mainAxisSpacing: 16,
+    ),
+    itemCount: entries.length,
+    itemBuilder: (context, index) {
+      final entry = entries[index];
+      final selected = selectedPaths.contains(entry.selectionKey);
+      final colors = Theme.of(context).colorScheme;
+      final previewAsset = entry.media.isEmpty ? null : entry.media.first.asset;
+      final description = entry.isDirectory
+          ? 'Folder • ${entry.media.length} supported media'
+          : switch (previewAsset?.kind) {
+              MediaKind.video => 'Video',
+              MediaKind.generated => 'Generated',
+              MediaKind.photo => 'Photo',
+              null => 'Media',
+            };
+      return Tooltip(
+        message: 'Original location: ${entry.originalPath}',
+        child: Material(
+          color: selected
+              ? colors.primary.withValues(alpha: .13)
+              : colors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(15),
+            side: BorderSide(
+              color: selected ? colors.primary : colors.outlineVariant,
+              width: selected ? 2 : 1,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onToggleSelection(entry),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (previewAsset != null)
+                        _TileMedia(asset: previewAsset)
+                      else
+                        ColoredBox(
+                          color: colors.surfaceContainerHighest,
+                          child: Center(
+                            child: Icon(
+                              Icons.folder_rounded,
+                              size: 52,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      if (entry.isDirectory)
+                        Positioned(
+                          left: 9,
+                          top: 9,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: .62),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              child: Text(
+                                'Folder',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      Positioned(
+                        top: 8,
+                        right: 8,
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 120),
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? colors.primary
+                                : Colors.black.withValues(alpha: .48),
+                            shape: BoxShape.circle,
+                            border: Border.all(color: Colors.white70),
+                          ),
+                          child: selected
+                              ? const Icon(
+                                  Icons.check_rounded,
+                                  color: Colors.white,
+                                  size: 16,
+                                )
+                              : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 2),
+                  child: Text(
+                    entry.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 9),
+                  child: Text(
+                    description,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: colors.onSurfaceVariant),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -4837,6 +6178,7 @@ class _FolderCollections extends StatelessWidget {
       return const Center(child: Text('No folders contain media.'));
     }
     return GridView.builder(
+      primary: false,
       padding: const EdgeInsets.all(24),
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 250,
@@ -5082,6 +6424,7 @@ class _MediaGridState extends State<_MediaGrid> {
             thumbVisibility: true,
             child: CustomScrollView(
               controller: _scrollController,
+              primary: false,
               slivers: [
                 for (final sliver in slivers)
                   SliverPadding(
@@ -6462,6 +7805,7 @@ class _MediaViewerState extends State<_MediaViewer> {
                                     const Divider(color: Color(0xFF30343A)),
                                     Expanded(
                                       child: ListView(
+                                        primary: false,
                                         children: [
                                           Row(
                                             children: [
@@ -6997,6 +8341,7 @@ class _ChatPanel extends StatelessWidget {
                     )
                   : ListView.builder(
                       controller: scrollController,
+                      primary: false,
                       padding: const EdgeInsets.fromLTRB(16, 18, 16, 14),
                       itemCount: messages.length + (sending ? 1 : 0),
                       itemBuilder: (context, index) {
@@ -7491,13 +8836,19 @@ class _MessageBubble extends StatelessWidget {
                       child: const Text('Cancel'),
                     ),
                     const SizedBox(width: 6),
-                    FilledButton(
+                    FilledButton.icon(
                       onPressed: () => onConfirmAction(action),
                       style: FilledButton.styleFrom(
                         backgroundColor: const Color(0xFFD5D7D2),
                         foregroundColor: const Color(0xFF202120),
                       ),
-                      child: const Text('Confirm'),
+                      icon: Icon(
+                        action.trash
+                            ? Icons.delete_outline_rounded
+                            : Icons.edit_outlined,
+                        size: 19,
+                      ),
+                      label: const Text('Confirm'),
                     ),
                   ],
                 ),
@@ -7605,6 +8956,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
       child: _loading
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
+              primary: false,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
@@ -7650,7 +9002,15 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                         trailing: IconButton(
                           tooltip: 'Remove key',
                           onPressed: () => _removeKey(index),
-                          icon: const Icon(Icons.remove_circle_outline),
+                          style: IconButton.styleFrom(
+                            foregroundColor: Theme.of(context)
+                                .colorScheme
+                                .error,
+                          ),
+                          icon: const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 19,
+                          ),
                         ),
                       ),
                   const SizedBox(height: 13),

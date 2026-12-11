@@ -9,11 +9,41 @@ import 'package:path/path.dart' as p;
 
 import '../models/media_asset.dart';
 
+class TrashMediaItem {
+  const TrashMediaItem({required this.asset, required this.originalPath});
+
+  final MediaAsset asset;
+  final String originalPath;
+}
+
+class TrashEntry {
+  const TrashEntry({
+    required this.path,
+    required this.infoPath,
+    required this.originalPath,
+    required this.isDirectory,
+    required this.media,
+  });
+
+  final String path;
+  final String infoPath;
+  final String originalPath;
+  final bool isDirectory;
+  final List<TrashMediaItem> media;
+
+  String get name => p.basename(originalPath);
+  String get selectionKey => p.normalize(p.absolute(path));
+  Iterable<String> get originalMediaPaths =>
+      media.map((item) => item.originalPath);
+}
+
 class LocalLibrary {
-  LocalLibrary({String? settingsPath})
-    : _settingsFile = File(settingsPath ?? _settingsPath());
+  LocalLibrary({String? settingsPath, String? trashRoot})
+    : _settingsFile = File(settingsPath ?? _settingsPath()),
+      _trashRootOverride = trashRoot;
 
   final File _settingsFile;
+  final String? _trashRootOverride;
   static const _maxItems = 20000;
   Future<void> _settingsWriteQueue = Future<void>.value();
 
@@ -264,8 +294,18 @@ class LocalLibrary {
 
   Future<MediaAsset> restoreFromLocked(MediaAsset asset, String root) async {
     final rootPath = p.normalize(p.absolute(root));
+    return restoreFromLockedToFolder(asset, rootPath, rootPath);
+  }
+
+  Future<MediaAsset> restoreFromLockedToFolder(
+    MediaAsset asset,
+    String root,
+    String destinationDirectory,
+  ) async {
+    final rootPath = p.normalize(p.absolute(root));
     final sourcePath = p.normalize(p.absolute(asset.path));
     final lockedPath = p.join(rootPath, '.locked');
+    final destinationPath = p.normalize(p.absolute(destinationDirectory));
     await _secureLockedDirectory(lockedPath);
     if (!p.isWithin(lockedPath, sourcePath) ||
         await FileSystemEntity.type(sourcePath, followLinks: false) !=
@@ -275,12 +315,56 @@ class LocalLibrary {
         asset.path,
       );
     }
-    final destination = _uniquePath(rootPath, p.basename(asset.path));
+    if ((!p.equals(destinationPath, rootPath) &&
+            !p.isWithin(rootPath, destinationPath)) ||
+        p.equals(destinationPath, lockedPath) ||
+        p.isWithin(lockedPath, destinationPath) ||
+        !await _isLibraryDirectory(rootPath, destinationPath)) {
+      throw FileSystemException(
+        'The restore destination must be a visible library folder.',
+        destinationPath,
+      );
+    }
+    if (!p.equals(destinationPath, rootPath) &&
+        p
+            .split(p.relative(destinationPath, from: rootPath))
+            .any((part) => part.startsWith('.'))) {
+      throw FileSystemException(
+        'The restore destination must be a visible library folder.',
+        destinationPath,
+      );
+    }
+    final destination = _uniquePath(destinationPath, p.basename(asset.path));
     final restored = await File(sourcePath).rename(destination);
     return MediaAsset.fromFile(restored, root: rootPath);
   }
 
+  Future<void> deleteEmptyFolder(String root, String folderPath) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final sourcePath = p.normalize(p.absolute(folderPath));
+    if (!await _isManagedVisibleFolder(rootPath, sourcePath)) {
+      throw FileSystemException(
+        'The selected folder cannot be removed.',
+        sourcePath,
+      );
+    }
+    final directory = Directory(sourcePath);
+    await for (final _ in directory.list(followLinks: false)) {
+      throw FileSystemException('The folder is no longer empty.', sourcePath);
+    }
+    await directory.delete();
+  }
+
   Future<void> _secureLockedDirectory(String path) async {
+    final initialType = await FileSystemEntity.type(path, followLinks: false);
+    if (initialType == FileSystemEntityType.notFound) {
+      await Directory(path).create();
+    } else if (initialType != FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'The Locked Folder path is not a real directory.',
+        path,
+      );
+    }
     if (await FileSystemEntity.type(path, followLinks: false) !=
         FileSystemEntityType.directory) {
       throw FileSystemException(
@@ -948,7 +1032,6 @@ class LocalLibrary {
   }
 
   Future<void> moveToTrash(MediaAsset asset) async {
-    final source = File(asset.path);
     if (await FileSystemEntity.type(asset.path, followLinks: false) !=
         FileSystemEntityType.file) {
       throw FileSystemException(
@@ -964,6 +1047,120 @@ class LocalLibrary {
       // Use the freedesktop Trash directory when gio is unavailable.
     }
 
+    await _moveToTrashFallback(asset.path);
+  }
+
+  Future<void> moveFolderToTrash(String root, String folderPath) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final sourcePath = p.normalize(p.absolute(folderPath));
+    if (!await _isManagedVisibleFolder(rootPath, sourcePath)) {
+      throw FileSystemException(
+        'The selected folder cannot be moved to Trash.',
+        sourcePath,
+      );
+    }
+    try {
+      final result = await Process.run('gio', ['trash', sourcePath]);
+      if (result.exitCode == 0) return;
+    } on ProcessException {
+      // Use the freedesktop Trash directory when gio is unavailable.
+    }
+    await _moveToTrashFallback(sourcePath);
+  }
+
+  Future<List<TrashEntry>> listTrash(
+    String root, {
+    bool includeLocked = false,
+  }) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final filesDirectory = Directory(p.join(_trashRootPath, 'files'));
+    final infoDirectory = Directory(p.join(_trashRootPath, 'info'));
+    if (!await filesDirectory.exists() || !await infoDirectory.exists()) {
+      return const [];
+    }
+    final entries = <TrashEntry>[];
+    await for (final entity in filesDirectory.list(followLinks: false)) {
+      if (entries.length >= _maxItems) break;
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
+      if (type != FileSystemEntityType.file &&
+          type != FileSystemEntityType.directory) {
+        continue;
+      }
+      final infoPath = p.join(
+        infoDirectory.path,
+        '${p.basename(entity.path)}.trashinfo',
+      );
+      final infoFile = File(infoPath);
+      if (!await infoFile.exists()) continue;
+      final originalPath = _readTrashInfoPath(await infoFile.readAsString());
+      final isLockedMedia =
+          includeLocked &&
+          type == FileSystemEntityType.file &&
+          _isLockedMediaPath(rootPath, originalPath);
+      if (!_isVisibleLibraryPath(rootPath, originalPath) && !isLockedMedia) {
+        continue;
+      }
+      final media = <TrashMediaItem>[];
+      if (type == FileSystemEntityType.file) {
+        if (MediaAsset.kindForPath(originalPath) == null) continue;
+        media.add(
+          await _trashMediaItem(File(entity.path), originalPath, rootPath),
+        );
+      } else {
+        await _collectTrashFolderMedia(
+          Directory(entity.path),
+          originalPath,
+          rootPath,
+          media,
+          '',
+        );
+      }
+      entries.add(
+        TrashEntry(
+          path: p.normalize(p.absolute(entity.path)),
+          infoPath: infoPath,
+          originalPath: originalPath,
+          isDirectory: type == FileSystemEntityType.directory,
+          media: List.unmodifiable(media),
+        ),
+      );
+    }
+    entries.sort(
+      (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    );
+    return entries;
+  }
+
+  Future<void> deleteTrashEntry(TrashEntry entry, String root) async {
+    await _validateTrashEntry(entry, root);
+    await _deleteEntity(entry.path);
+    final metadata = File(entry.infoPath);
+    if (await metadata.exists()) await metadata.delete();
+  }
+
+  Future<String> restoreTrashEntry(
+    TrashEntry entry,
+    String root, {
+    bool allowLocked = false,
+  }) async {
+    await _validateTrashEntry(entry, root, allowLocked: allowLocked);
+    final originalPath = entry.originalPath;
+    final parentPath = p.dirname(originalPath);
+    await _ensureVisibleRestoreParent(
+      root,
+      parentPath,
+      allowLocked: allowLocked,
+    );
+    final destination = _uniquePath(parentPath, p.basename(originalPath));
+    await _moveEntity(entry.path, destination);
+    final metadata = File(entry.infoPath);
+    if (await metadata.exists()) await metadata.delete();
+    return destination;
+  }
+
+  String get _trashRootPath {
+    final override = _trashRootOverride;
+    if (override != null) return p.normalize(p.absolute(override));
     final home = Platform.environment['HOME'];
     if (home == null || home.isEmpty) {
       throw StateError('Cannot locate your home folder for the desktop Trash.');
@@ -972,18 +1169,21 @@ class LocalLibrary {
     final dataRoot = dataHome == null || dataHome.isEmpty
         ? p.join(home, '.local', 'share')
         : dataHome;
-    final trashRoot = p.join(dataRoot, 'Trash');
-    final filesDirectory = Directory(p.join(trashRoot, 'files'));
-    final infoDirectory = Directory(p.join(trashRoot, 'info'));
+    return p.join(dataRoot, 'Trash');
+  }
+
+  Future<void> _moveToTrashFallback(String sourcePath) async {
+    final filesDirectory = Directory(p.join(_trashRootPath, 'files'));
+    final infoDirectory = Directory(p.join(_trashRootPath, 'info'));
     await filesDirectory.create(recursive: true);
     await infoDirectory.create(recursive: true);
-
     final destinationPath = _uniquePath(
       filesDirectory.path,
-      p.basename(asset.path),
+      p.basename(sourcePath),
     );
-    final trashName = p.basename(destinationPath);
-    final infoFile = File(p.join(infoDirectory.path, '$trashName.trashinfo'));
+    final infoFile = File(
+      p.join(infoDirectory.path, '${p.basename(destinationPath)}.trashinfo'),
+    );
     final deletion = DateTime.now();
     final deletionDate =
         '${deletion.year.toString().padLeft(4, '0')}-'
@@ -992,29 +1192,255 @@ class LocalLibrary {
         '${deletion.hour.toString().padLeft(2, '0')}:'
         '${deletion.minute.toString().padLeft(2, '0')}:'
         '${deletion.second.toString().padLeft(2, '0')}';
-    final encodedPath = Uri.encodeComponent(p.absolute(asset.path))
+    final encodedPath = Uri.encodeComponent(p.absolute(sourcePath))
         .replaceAll('%2F', '/');
     await infoFile.writeAsString(
       '[Trash Info]\nPath=$encodedPath\nDeletionDate=$deletionDate\n',
       flush: true,
     );
-
     try {
-      await source.rename(destinationPath);
-    } on FileSystemException catch (renameError) {
-      try {
-        await source.copy(destinationPath);
-        await source.delete();
-      } on FileSystemException catch (copyError) {
-        final destination = File(destinationPath);
-        if (await destination.exists()) await destination.delete();
-        if (await infoFile.exists()) await infoFile.delete();
+      await _moveEntity(sourcePath, destinationPath);
+    } catch (_) {
+      if (await infoFile.exists()) await infoFile.delete();
+      rethrow;
+    }
+  }
+
+  String _readTrashInfoPath(String content) {
+    String? encodedPath;
+    for (final line in const LineSplitter().convert(content)) {
+      if (line.startsWith('Path=')) {
+        encodedPath = line.substring('Path='.length);
+        break;
+      }
+    }
+    if (encodedPath == null || encodedPath.isEmpty) {
+      throw const FormatException('Trash metadata has no original path.');
+    }
+    final originalPath = Uri.decodeComponent(encodedPath);
+    if (!p.isAbsolute(originalPath)) {
+      throw const FormatException('Trash metadata path must be absolute.');
+    }
+    return p.normalize(p.absolute(originalPath));
+  }
+
+  bool _isVisibleLibraryPath(String root, String path) {
+    if (!p.isWithin(root, path)) return false;
+    final relative = p.relative(path, from: root);
+    return !p.split(relative).any((part) => part.startsWith('.'));
+  }
+
+  bool _isLockedMediaPath(String root, String path) {
+    final lockedPath = p.join(root, '.locked');
+    return p.isWithin(lockedPath, path);
+  }
+
+  Future<void> _collectTrashFolderMedia(
+    Directory directory,
+    String originalFolderPath,
+    String root,
+    List<TrashMediaItem> media,
+    String relativeDirectory,
+  ) async {
+    if (media.length >= _maxItems) return;
+    await for (final entity in directory.list(followLinks: false)) {
+      if (media.length >= _maxItems) break;
+      if (p.basename(entity.path).startsWith('.')) continue;
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
+      if (type == FileSystemEntityType.directory && entity is Directory) {
+        await _collectTrashFolderMedia(
+          entity,
+          originalFolderPath,
+          root,
+          media,
+          p.join(relativeDirectory, p.basename(entity.path)),
+        );
+        continue;
+      }
+      if (type != FileSystemEntityType.file ||
+          entity is! File ||
+          MediaAsset.kindForPath(entity.path) == null) {
+        continue;
+      }
+      final originalPath = p.normalize(
+        p.join(originalFolderPath, relativeDirectory, p.basename(entity.path)),
+      );
+      media.add(await _trashMediaItem(entity, originalPath, root));
+    }
+  }
+
+  Future<TrashMediaItem> _trashMediaItem(
+    File file,
+    String originalPath,
+    String root,
+  ) async {
+    final physical = await MediaAsset.fromFile(file, root: root);
+    final generated =
+        p.isWithin(p.join(root, 'generate'), originalPath) ||
+        p.isWithin(p.join(root, 'Generated'), originalPath);
+    final asset = MediaAsset(
+      path: physical.path,
+      name: p.basename(originalPath),
+      kind: generated
+          ? MediaKind.generated
+          : MediaAsset.kindForPath(originalPath)!,
+      size: physical.size,
+      modifiedAt: physical.modifiedAt,
+    );
+    return TrashMediaItem(asset: asset, originalPath: originalPath);
+  }
+
+  Future<void> _validateTrashEntry(
+    TrashEntry entry,
+    String root, {
+    bool allowLocked = false,
+  }) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final filesPath = p.normalize(p.join(_trashRootPath, 'files'));
+    final infoPath = p.normalize(p.join(_trashRootPath, 'info'));
+    final expectedInfoPath = p.join(
+      infoPath,
+      '${p.basename(entry.path)}.trashinfo',
+    );
+    final lockedMedia =
+        allowLocked &&
+        !entry.isDirectory &&
+        _isLockedMediaPath(rootPath, entry.originalPath);
+    if (!p.isWithin(filesPath, entry.path) ||
+        !p.equals(expectedInfoPath, entry.infoPath) ||
+        (!_isVisibleLibraryPath(rootPath, entry.originalPath) &&
+            !lockedMedia)) {
+      throw FileSystemException('This Trash entry is not a library item.');
+    }
+    final expectedType = entry.isDirectory
+        ? FileSystemEntityType.directory
+        : FileSystemEntityType.file;
+    if (await FileSystemEntity.type(entry.path, followLinks: false) !=
+        expectedType) {
+      throw FileSystemException(
+        'This Trash item no longer exists.',
+        entry.path,
+      );
+    }
+    if (!await File(entry.infoPath).exists()) {
+      throw FileSystemException('Trash metadata is missing.', entry.infoPath);
+    }
+    if (_readTrashInfoPath(await File(entry.infoPath).readAsString()) !=
+        entry.originalPath) {
+      throw FileSystemException(
+        'Trash metadata changed; refresh Trash and try again.',
+        entry.infoPath,
+      );
+    }
+  }
+
+  Future<void> _ensureVisibleRestoreParent(
+    String root,
+    String parent, {
+    bool allowLocked = false,
+  }) async {
+    final rootPath = p.normalize(p.absolute(root));
+    final parentPath = p.normalize(p.absolute(parent));
+    final lockedPath = p.join(rootPath, '.locked');
+    if (allowLocked && p.equals(lockedPath, parentPath)) {
+      await _secureLockedDirectory(lockedPath);
+      return;
+    }
+    if (!p.equals(rootPath, parentPath) &&
+        (!p.isWithin(rootPath, parentPath) ||
+            !_isVisibleLibraryPath(rootPath, parentPath))) {
+      throw FileSystemException(
+        'The original location is not a visible library folder.',
+        parentPath,
+      );
+    }
+    if (p.equals(rootPath, parentPath)) return;
+    var current = rootPath;
+    for (final part in p.split(p.relative(parentPath, from: rootPath))) {
+      current = p.join(current, part);
+      final type = await FileSystemEntity.type(current, followLinks: false);
+      if (type == FileSystemEntityType.notFound) {
+        await Directory(current).create();
+      } else if (type != FileSystemEntityType.directory) {
         throw FileSystemException(
-          'Could not move this file to Trash: $renameError; '
-          'copy fallback failed: $copyError',
-          asset.path,
+          'The original location is blocked by a non-folder item.',
+          current,
         );
       }
+    }
+  }
+
+  Future<void> _moveEntity(String sourcePath, String destinationPath) async {
+    final type = await FileSystemEntity.type(sourcePath, followLinks: false);
+    try {
+      if (type == FileSystemEntityType.file) {
+        await File(sourcePath).rename(destinationPath);
+      } else if (type == FileSystemEntityType.directory) {
+        await Directory(sourcePath).rename(destinationPath);
+      } else {
+        throw FileSystemException('Unsupported Trash item type.', sourcePath);
+      }
+    } on FileSystemException catch (error) {
+      if (error.osError?.errorCode != 18) rethrow;
+      try {
+        await _copyEntity(sourcePath, destinationPath);
+        await _deleteEntity(sourcePath);
+      } catch (copyError, stackTrace) {
+        try {
+          if (await FileSystemEntity.type(
+                destinationPath,
+                followLinks: false,
+              ) !=
+              FileSystemEntityType.notFound) {
+            await _deleteEntity(destinationPath);
+          }
+        } catch (cleanupError) {
+          throw FileSystemException(
+            'The move failed and its incomplete destination could not be removed: $cleanupError',
+            destinationPath,
+          );
+        }
+        Error.throwWithStackTrace(copyError, stackTrace);
+      }
+    }
+  }
+
+  Future<void> _copyEntity(String sourcePath, String destinationPath) async {
+    final type = await FileSystemEntity.type(sourcePath, followLinks: false);
+    if (type == FileSystemEntityType.file) {
+      await File(sourcePath).copy(destinationPath);
+      return;
+    }
+    if (type == FileSystemEntityType.link) {
+      final target = await Link(sourcePath).target();
+      await Link(destinationPath).create(target);
+      return;
+    }
+    if (type != FileSystemEntityType.directory) {
+      throw FileSystemException('Unsupported file type.', sourcePath);
+    }
+    final destination = Directory(destinationPath);
+    await destination.create();
+    await for (final entity in Directory(sourcePath).list(followLinks: false)) {
+      await _copyEntity(
+        entity.path,
+        p.join(destinationPath, p.basename(entity.path)),
+      );
+    }
+  }
+
+  Future<void> _deleteEntity(String path) async {
+    final type = await FileSystemEntity.type(path, followLinks: false);
+    if (type == FileSystemEntityType.file) {
+      await File(path).delete();
+    } else if (type == FileSystemEntityType.directory) {
+      await Directory(path).delete(recursive: true);
+    } else if (type == FileSystemEntityType.link) {
+      await Link(path).delete();
+    } else if (type == FileSystemEntityType.notFound) {
+      throw FileSystemException('Trash item no longer exists.', path);
+    } else {
+      throw FileSystemException('Unsupported Trash item type.', path);
     }
   }
 
